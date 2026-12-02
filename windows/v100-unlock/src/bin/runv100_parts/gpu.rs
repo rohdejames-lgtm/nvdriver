@@ -4,10 +4,17 @@
 //!
 //! * `bench`: memory bandwidth (device-to-device copies), FP16 tensor-core
 //!   throughput (WMMA 16x16x16, FP32 accumulate) and FP32 FMA throughput.
-//! * `load`: the optimizer's sustained AI-style load, alternating copies and
-//!   tensor work, and checking both: the copied data against a known pattern
-//!   and every tensor result against its exact expected value. A wrong bit
-//!   fails the trial even when ECC stays quiet.
+//! * `load`: the optimizer's sustained AI-style load. It alternates
+//!   - writing a fresh pattern over most of the card's memory (every HBM2
+//!     stack, bank and partition, not one small buffer),
+//!   - reading it all back and checking every word on the GPU (the read
+//!     pass is also the bandwidth number: LLM token generation is a
+//!     read-only stream over the weights), and
+//!   - tensor-core matrix work whose every result has an exact expected
+//!     value.
+//!
+//!   A wrong bit fails the trial even when ECC stays quiet, and ECC sees
+//!   the whole memory being exercised.
 
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -68,6 +75,7 @@ pub struct Cuda {
     module_get_function: unsafe extern "C" fn(*mut Ptr, Ptr, *const c_char) -> i32,
     module_unload: unsafe extern "C" fn(Ptr) -> i32,
     mem_alloc: unsafe extern "C" fn(*mut u64, usize) -> i32,
+    mem_get_info: unsafe extern "C" fn(*mut usize, *mut usize) -> i32,
     mem_free: unsafe extern "C" fn(u64) -> i32,
     memcpy_htod: unsafe extern "C" fn(u64, *const c_void, usize) -> i32,
     memcpy_dtoh: unsafe extern "C" fn(*mut c_void, u64, usize) -> i32,
@@ -112,6 +120,7 @@ impl Cuda {
             module_get_function: sym!(lib, "cuModuleGetFunction"),
             module_unload: sym!(lib, "cuModuleUnload"),
             mem_alloc: sym!(lib, "cuMemAlloc_v2"),
+            mem_get_info: sym!(lib, "cuMemGetInfo_v2"),
             mem_free: sym!(lib, "cuMemFree_v2"),
             memcpy_htod: sym!(lib, "cuMemcpyHtoD_v2"),
             memcpy_dtoh: sym!(lib, "cuMemcpyDtoH_v2"),
@@ -194,6 +203,8 @@ struct Ctx<'a> {
     module: Ptr,
     mma: Ptr,
     fma: Ptr,
+    fill: Ptr,
+    check: Ptr,
     ev: [Ptr; 2],
     buffers: Vec<u64>,
 }
@@ -202,7 +213,8 @@ impl<'a> Ctx<'a> {
     fn new(cuda: &'a Cuda, dev: &Device) -> Result<Ctx<'a>, String> {
         let mut ctx = std::ptr::null_mut();
         cuda.check(unsafe { (cuda.ctx_create)(&mut ctx, 0, dev.ordinal) }, "cuCtxCreate")?;
-        let mut me = Ctx { cuda, ctx, module: std::ptr::null_mut(), mma: std::ptr::null_mut(), fma: std::ptr::null_mut(), ev: [std::ptr::null_mut(); 2], buffers: Vec::new() };
+        let null = std::ptr::null_mut();
+        let mut me = Ctx { cuda, ctx, module: null, mma: null, fma: null, fill: null, check: null, ev: [null; 2], buffers: Vec::new() };
         let ptx = format!("{}\0", ptx());
         let mut log = vec![0u8; 4096];
         let mut options = [JIT_ERROR_LOG_BUFFER, JIT_ERROR_LOG_BUFFER_SIZE_BYTES];
@@ -216,10 +228,19 @@ impl<'a> Ctx<'a> {
         }
         cuda.check(unsafe { (cuda.module_get_function)(&mut me.mma, me.module, c"mma_loop".as_ptr()) }, "mma_loop")?;
         cuda.check(unsafe { (cuda.module_get_function)(&mut me.fma, me.module, c"fma_loop".as_ptr()) }, "fma_loop")?;
+        cuda.check(unsafe { (cuda.module_get_function)(&mut me.fill, me.module, c"mem_fill".as_ptr()) }, "mem_fill")?;
+        cuda.check(unsafe { (cuda.module_get_function)(&mut me.check, me.module, c"mem_check".as_ptr()) }, "mem_check")?;
         for e in me.ev.iter_mut() {
             cuda.check(unsafe { (cuda.event_create)(e, 0) }, "cuEventCreate")?;
         }
         Ok(me)
+    }
+
+    /// Free device memory, bytes.
+    fn free_bytes(&self) -> Result<usize, String> {
+        let (mut free, mut total) = (0usize, 0usize);
+        self.cuda.check(unsafe { (self.cuda.mem_get_info)(&mut free, &mut total) }, "cuMemGetInfo")?;
+        Ok(free)
     }
 
     fn alloc(&mut self, bytes: usize) -> Result<u64, String> {
@@ -349,7 +370,52 @@ pub fn ptx() -> String {
     for i in 1..8 {
         s += &format!("add.f32 %f0, %f0, %f{i};\n");
     }
-    s += "mul.wide.u32 %rd1, %r5, 4;\nadd.u64 %rd2, %rd0, %rd1;\nst.global.f32 [%rd2], %f0;\nret;\n}\n";
+    s += "mul.wide.u32 %rd1, %r5, 4;\nadd.u64 %rd2, %rd0, %rd1;\nst.global.f32 [%rd2], %f0;\nret;\n}\n\n";
+    s += &memory_ptx();
+    s
+}
+
+/// `mem_fill(buf, n4, seed)` writes word k of `buf` (n4 x 16 bytes) as
+/// `(k * 0x9E3779B1) ^ seed`; `mem_check(buf, n4, seed, errs)` reads it all
+/// back and adds the number of words that differ to `*errs`. Both stride
+/// over the buffer with 16-byte vector accesses.
+fn memory_ptx() -> String {
+    // the index and the four expected words of vector %rd2 into %r6..%r9
+    let expect = "cvt.u32.u64 %r5, %rd2;\nshl.b32 %r5, %r5, 2;\n\
+        mul.lo.u32 %r6, %r5, 0x9E3779B1;\nxor.b32 %r6, %r6, %r0;\n\
+        add.u32 %r7, %r5, 1;\nmul.lo.u32 %r7, %r7, 0x9E3779B1;\nxor.b32 %r7, %r7, %r0;\n\
+        add.u32 %r8, %r5, 2;\nmul.lo.u32 %r8, %r8, 0x9E3779B1;\nxor.b32 %r8, %r8, %r0;\n\
+        add.u32 %r9, %r5, 3;\nmul.lo.u32 %r9, %r9, 0x9E3779B1;\nxor.b32 %r9, %r9, %r0;\n\
+        shl.b64 %rd5, %rd2, 4;\nadd.u64 %rd6, %rd0, %rd5;\n";
+    // thread index %rd2 and grid stride %rd4
+    let index = "mov.u32 %r1, %ctaid.x;\nmov.u32 %r2, %ntid.x;\nmov.u32 %r3, %tid.x;\nmov.u32 %r4, %nctaid.x;\n\
+        mul.wide.u32 %rd2, %r1, %r2;\ncvt.u64.u32 %rd3, %r3;\nadd.u64 %rd2, %rd2, %rd3;\n\
+        mul.wide.u32 %rd4, %r4, %r2;\n";
+    let mut s = String::new();
+    s += ".visible .entry mem_fill(.param .u64 p_buf, .param .u64 p_n4, .param .u32 p_seed)\n{\n\
+          .reg .pred %p;\n.reg .b32 %r<20>;\n.reg .b64 %rd<12>;\n\
+          ld.param.u64 %rd0, [p_buf];\nld.param.u64 %rd1, [p_n4];\nld.param.u32 %r0, [p_seed];\n\
+          cvta.to.global.u64 %rd0, %rd0;\n";
+    s += index;
+    s += "FILL_LOOP:\nsetp.ge.u64 %p, %rd2, %rd1;\n@%p bra FILL_END;\n";
+    s += expect;
+    s += "st.global.v4.u32 [%rd6], {%r6, %r7, %r8, %r9};\nadd.u64 %rd2, %rd2, %rd4;\nbra FILL_LOOP;\nFILL_END:\nret;\n}\n\n";
+
+    s += ".visible .entry mem_check(.param .u64 p_buf, .param .u64 p_n4, .param .u32 p_seed, .param .u64 p_errs)\n{\n\
+          .reg .pred %p;\n.reg .b32 %r<20>;\n.reg .b64 %rd<12>;\n\
+          ld.param.u64 %rd0, [p_buf];\nld.param.u64 %rd1, [p_n4];\nld.param.u32 %r0, [p_seed];\n\
+          cvta.to.global.u64 %rd0, %rd0;\nmov.u32 %r10, 0;\n";
+    s += index;
+    s += "CHECK_LOOP:\nsetp.ge.u64 %p, %rd2, %rd1;\n@%p bra CHECK_END;\n";
+    s += expect;
+    s += "ld.global.cs.v4.u32 {%r11, %r12, %r13, %r14}, [%rd6];\n";
+    for (got, want) in [(11, 6), (12, 7), (13, 8), (14, 9)] {
+        s += &format!("setp.ne.u32 %p, %r{got}, %r{want};\nselp.u32 %r15, 1, 0, %p;\nadd.u32 %r10, %r10, %r15;\n");
+    }
+    s += "add.u64 %rd2, %rd2, %rd4;\nbra CHECK_LOOP;\nCHECK_END:\n\
+          setp.eq.u32 %p, %r10, 0;\n@%p bra CHECK_DONE;\n\
+          ld.param.u64 %rd7, [p_errs];\ncvta.to.global.u64 %rd7, %rd7;\natom.global.add.u32 %r16, [%rd7], %r10;\n\
+          CHECK_DONE:\nret;\n}\n";
     s
 }
 
@@ -366,6 +432,11 @@ struct Kernels<'a> {
     fma_out: u64,
     mma_grid: u32,
     fma_grid: u32,
+    /// The memory-test buffer: most of the card's free memory (load only).
+    big: u64,
+    big_n4: u64,
+    errs: u64,
+    mem_grid: u32,
 }
 
 impl<'a> Kernels<'a> {
@@ -378,7 +449,53 @@ impl<'a> Kernels<'a> {
         let mma_out = ctx.alloc(mma_grid as usize * 8 * 1024)?;
         let fma_out = ctx.alloc(fma_grid as usize * 256 * 4)?;
         ctx.to_device(tile, &[0x3400_3400u32; 128])?; // 0.25 in FP16, twice per word
-        Ok(Kernels { ctx, src, dst, tile, mma_out, fma_out, mma_grid, fma_grid })
+        let errs = ctx.alloc(4)?;
+        Ok(Kernels { ctx, src, dst, tile, mma_out, fma_out, mma_grid, fma_grid, big: 0, big_n4: 0, errs, mem_grid: dev.sms * 8 })
+    }
+
+    /// Takes `share` of the free memory for the memory test (at least
+    /// 256 MB); tries smaller if the driver refuses.
+    fn take_memory(&mut self, share: f64) -> Result<u64, String> {
+        let free = self.ctx.free_bytes()? as f64;
+        let mut bytes = ((free * share) as u64 / (1 << 20)) << 20;
+        loop {
+            if bytes < 256 << 20 {
+                return Err(format!("only {:.0} MB of GPU memory is free for the memory test", free / 1e6));
+            }
+            let mut p = 0u64;
+            if unsafe { (self.ctx.cuda.mem_alloc)(&mut p, bytes as usize) } == 0 {
+                self.ctx.buffers.push(p);
+                self.big = p;
+                self.big_n4 = bytes / 16;
+                return Ok(bytes);
+            }
+            bytes = (bytes * 3 / 4 / (1 << 20)) << 20;
+        }
+    }
+
+    /// Writes the pattern for `seed` over the test buffer; GB/s.
+    fn fill(&self, seed: u32) -> Result<f64, String> {
+        let (mut b, mut n, mut sd) = (self.big, self.big_n4, seed);
+        let mut args = [&mut b as *mut u64 as Ptr, &mut n as *mut u64 as Ptr, &mut sd as *mut u32 as Ptr];
+        let ms = self.ctx.timed(|| self.ctx.launch(self.ctx.fill, self.mem_grid, &mut args))?;
+        Ok(self.big_n4 as f64 * 16.0 / (ms * 1e-3) / 1e9)
+    }
+
+    /// Reads the test buffer back and checks every word against `seed`;
+    /// (read GB/s, words that were wrong).
+    fn check(&self, seed: u32) -> Result<(f64, u32), String> {
+        self.ctx.to_device(self.errs, &[0])?;
+        let (mut b, mut n, mut sd, mut e) = (self.big, self.big_n4, seed, self.errs);
+        let mut args = [
+            &mut b as *mut u64 as Ptr,
+            &mut n as *mut u64 as Ptr,
+            &mut sd as *mut u32 as Ptr,
+            &mut e as *mut u64 as Ptr,
+        ];
+        let ms = self.ctx.timed(|| self.ctx.launch(self.ctx.check, self.mem_grid, &mut args))?;
+        let mut wrong = [0u32];
+        self.ctx.to_host(&mut wrong, self.errs)?;
+        Ok((self.big_n4 as f64 * 16.0 / (ms * 1e-3) / 1e9, wrong[0]))
     }
 
     /// GB/s for `count` copies (each reads and writes COPY_BYTES).
@@ -471,9 +588,13 @@ pub fn bench(cuda: &Cuda, dev: &Device, live: &Live, stop: &AtomicBool) -> Resul
 pub struct LoadOut {
     pub bandwidth_gbs: f64,
     pub tensor_tflops: f64,
-    /// Copied data, the source buffer and every tensor result checked out.
+    /// Every memory word and every tensor result checked out.
     pub verified: bool,
     pub problem: String,
+    /// Memory covered by the test, GB.
+    pub tested_gb: f64,
+    /// Full write + read passes over it.
+    pub passes: u32,
 }
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -484,29 +605,36 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
-fn pattern(i: usize) -> u32 {
-    (i as u32).wrapping_mul(0x9E37_79B1) ^ 0xA5C3_5A3C
-}
+
+/// Share of the free memory the optimizer's memory test covers.
+const TEST_SHARE: f64 = 0.80;
 
 pub fn load(cuda: &Cuda, dev: &Device, live: &Live, stop: &AtomicBool) -> Result<LoadOut, String> {
-    let k = Kernels::new(cuda, dev)?;
-    let words = COPY_BYTES / 4;
-    let host: Vec<u32> = (0..words).map(pattern).collect();
-    k.ctx.to_device(k.src, &host)?;
-
-    let copy_rate = k.bandwidth(8)?; // GB/s
-    let copies = ((copy_rate * 1e9 * 0.060) / (2.0 * COPY_BYTES as f64)).clamp(4.0, 400.0) as u32;
+    let mut k = Kernels::new(cuda, dev)?;
+    let bytes = k.take_memory(TEST_SHARE)?;
     let mma_work = k.mma_grid as f64 * 8.0 * 4.0 * MMA_FLOPS;
     let iters = k.calibrate(|k, n| k.mma(n), mma_work, 60.0)?;
 
     let start = Instant::now();
     let (mut bw, mut tc) = (Vec::new(), Vec::new());
-    let mut out = LoadOut { verified: true, ..LoadOut::default() };
+    let mut out = LoadOut { verified: true, tested_gb: bytes as f64 / 1e9, ..LoadOut::default() };
+    let mut pass = 0u32;
     while !stop.load(Ordering::Relaxed) {
-        let b = k.bandwidth(copies)?;
+        // a new pattern every pass, and its inverse every other pass, so
+        // every bit is written both ways
+        let seed = pass.wrapping_mul(0x85EB_CA6B) ^ if pass % 2 == 1 { 0xFFFF_FFFF } else { 0 };
+        pass += 1;
+        k.fill(seed)?;
+        let (b, wrong) = k.check(seed)?;
         let t = k.mma(iters)?;
         Live::put(&live.bandwidth, b);
         Live::put(&live.tensor, t);
+        out.passes = pass;
+        if wrong > 0 {
+            out.verified = false;
+            out.problem = format!("{wrong} memory word{} read back wrong (pass {pass})", if wrong == 1 { "" } else { "s" });
+            break;
+        }
         if start.elapsed().as_secs_f64() > 2.0 {
             bw.push(b);
             tc.push(t);
@@ -515,17 +643,6 @@ pub fn load(cuda: &Cuda, dev: &Device, live: &Live, stop: &AtomicBool) -> Result
             out.verified = false;
             out.problem = "tensor-core results were wrong".into();
             break;
-        }
-    }
-    if out.verified {
-        let mut back = vec![0u32; words];
-        for (buffer, what) in [(k.dst, "copied data"), (k.src, "stored data")] {
-            k.ctx.to_host(&mut back, buffer)?;
-            if let Some(i) = back.iter().enumerate().position(|(i, &v)| v != pattern(i)) {
-                out.verified = false;
-                out.problem = format!("{what} changed at word {i}");
-                break;
-            }
         }
     }
     out.bandwidth_gbs = median(bw);
@@ -555,6 +672,7 @@ pub struct Nvml {
     error_string: unsafe extern "C" fn(i32) -> *const c_char,
     field_values: Option<unsafe extern "C" fn(Ptr, i32, *mut FieldValue) -> i32>,
     temp_threshold: Option<unsafe extern "C" fn(Ptr, u32, *mut u32) -> i32>,
+    throttle_reasons: Option<unsafe extern "C" fn(Ptr, *mut u64) -> i32>,
 }
 
 /// nvmlFieldValue_t
@@ -598,6 +716,20 @@ pub struct Sample {
     pub mem_temp_c: Option<u32>,
     pub power_w: f64,
     pub core_mhz: u32,
+    /// nvmlClocksThrottleReasons bits at this moment (0 if not reported).
+    pub throttle: u64,
+}
+
+/// nvmlClocksThrottleReasonSwPowerCap: held at the power limit (normal).
+pub const THROTTLE_POWER_CAP: u64 = 0x4;
+/// HwSlowdown, SwThermalSlowdown, HwThermalSlowdown, HwPowerBrakeSlowdown:
+/// the card is protecting itself, which a tuned setting must never cause.
+pub const THROTTLE_PROTECT: u64 = 0x8 | 0x20 | 0x40 | 0x80;
+
+/// The protective throttle reasons in `bits`, in words.
+pub fn throttle_text(bits: u64) -> String {
+    let names = [(0x8, "hardware slowdown"), (0x20, "thermal slowdown"), (0x40, "hardware thermal slowdown"), (0x80, "power brake")];
+    names.iter().filter(|(b, _)| bits & b != 0).map(|(_, n)| *n).collect::<Vec<_>>().join(", ")
 }
 
 const CLOCK_GRAPHICS: u32 = 0;
@@ -626,6 +758,7 @@ impl Nvml {
             error_string: sym!(lib, "nvmlErrorString"),
             field_values: optional(lib, "nvmlDeviceGetFieldValues"),
             temp_threshold: optional(lib, "nvmlDeviceGetTemperatureThreshold"),
+            throttle_reasons: optional(lib, "nvmlDeviceGetCurrentClocksThrottleReasons"),
         };
         let r = unsafe { init() };
         if r != 0 {
@@ -668,7 +801,13 @@ impl Nvml {
             (self.power_usage)(d, &mut p);
             (self.clock_info)(d, CLOCK_GRAPHICS, &mut c);
         }
-        Some(Sample { temp_c: t, mem_temp_c: self.mem_temp(h), power_w: p as f64 / 1000.0, core_mhz: c })
+        let mut reasons = 0u64;
+        if let Some(f) = self.throttle_reasons {
+            if unsafe { f(d, &mut reasons) } != 0 {
+                reasons = 0;
+            }
+        }
+        Some(Sample { temp_c: t, mem_temp_c: self.mem_temp(h), power_w: p as f64 / 1000.0, core_mhz: c, throttle: reasons })
     }
 
     /// The HBM2 temperature, °C, if this driver and card report it.

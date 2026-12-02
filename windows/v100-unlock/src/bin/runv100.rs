@@ -117,6 +117,7 @@ mod win {
             Some("--cli") => return v100_unlock::app::main(&args[1..]),
             Some("--preview") => return preview(&args[1..]),
             Some("--bench") => return bench_cli(&args[1..]),
+            Some("--load") => return load_cli(&args[1..]),
             Some("--conflicts") => {
                 let found = conflicting_programs();
                 let text = if found.is_empty() { "none\r\n".to_string() } else { format!("{}\r\n", found.join("\r\n")) };
@@ -330,6 +331,7 @@ mod win {
         lab(|l| {
             l.max_temp = cfg.max_temp;
             l.max_mem_temp = cfg.max_mem_temp;
+            l.profile = cfg.profile;
             l.sync_temp = true;
             l.sync_mem = true;
         });
@@ -592,6 +594,7 @@ mod win {
                         cfg.power_w = if s.power_w == stock.power_w { 0 } else { s.power_w };
                         cfg.max_temp = opts.max_temp;
                         cfg.max_mem_temp = opts.max_mem_temp;
+                        cfg.profile = opts.profile;
                         match cfg.save() {
                             Ok(path) => say(&format!("Saved to {path} (the old file is RunV100.cfg.bak)")),
                             Err(e) => say(&format!("Could not save RunV100.cfg ({e}); using the result for this run only")),
@@ -607,6 +610,11 @@ mod win {
                 }
             }
             _ => step(S_OPT, St::Skip, if opts.optimize { "unavailable" } else { "off" }),
+        }
+        // the optimizer measures its own way (read bandwidth over most of
+        // the memory); the after-benchmark compares with the before-benchmark
+        if let Some(b) = &before {
+            lab(|l| l.before = bench_values(b).map(Some));
         }
 
         // -- clocks
@@ -874,6 +882,8 @@ mod win {
         max_temp: u32,
         /// The optimizer's HBM2 temperature limit, °C.
         max_mem_temp: u32,
+        /// What the optimizer tunes for.
+        profile: tune::Profile,
     }
 
     const CONFIG_HELP: &str = "# ndiv: HBM2 clock = 13.5 MHz x ndiv. 65 = stock 877.5 MHz, 72 = 972,\r\n\
@@ -890,12 +900,12 @@ mod win {
             let text = match std::fs::read_to_string(&path) {
                 Ok(text) => text,
                 Err(_) => {
-                    let default = Config { ndiv: DEFAULT_NDIV, core_mhz: 0, power_w: 0, max_temp: DEFAULT_MAX_TEMP, max_mem_temp: DEFAULT_MAX_MEM_TEMP }.text("");
+                    let default = Config { ndiv: DEFAULT_NDIV, core_mhz: 0, power_w: 0, max_temp: DEFAULT_MAX_TEMP, max_mem_temp: DEFAULT_MAX_MEM_TEMP, profile: tune::Profile::Balanced }.text("");
                     let _ = std::fs::write(&path, &default);
                     default
                 }
             };
-            let mut cfg = Config { ndiv: DEFAULT_NDIV, core_mhz: 0, power_w: 0, max_temp: DEFAULT_MAX_TEMP, max_mem_temp: DEFAULT_MAX_MEM_TEMP };
+            let mut cfg = Config { ndiv: DEFAULT_NDIV, core_mhz: 0, power_w: 0, max_temp: DEFAULT_MAX_TEMP, max_mem_temp: DEFAULT_MAX_MEM_TEMP, profile: tune::Profile::Balanced };
             for line in text.lines() {
                 let line = line.trim();
                 if line.is_empty() || line.starts_with('#') {
@@ -904,6 +914,12 @@ mod win {
                 let Some((key, value)) = line.split_once('=') else {
                     return Err(format!("{}: cannot read line '{line}'", path.display()));
                 };
+                if key.trim() == "profile" {
+                    let word = value.split('#').next().unwrap_or("");
+                    cfg.profile = tune::Profile::from_key(word)
+                        .ok_or_else(|| format!("{}: profile must be llm, balanced or training", path.display()))?;
+                    continue;
+                }
                 let value: u32 = value
                     .split('#')
                     .next()
@@ -928,8 +944,8 @@ mod win {
                 }
             }
             dbg(&format!(
-                "config {}: ndiv={} core_mhz={} power_w={} max_temp={} max_mem_temp={}",
-                path.display(), cfg.ndiv, cfg.core_mhz, cfg.power_w, cfg.max_temp, cfg.max_mem_temp
+                "config {}: ndiv={} core_mhz={} power_w={} max_temp={} max_mem_temp={} profile={}",
+                path.display(), cfg.ndiv, cfg.core_mhz, cfg.power_w, cfg.max_temp, cfg.max_mem_temp, cfg.profile.key()
             ));
             Ok(cfg)
         }
@@ -945,8 +961,11 @@ mod win {
                  # max_temp: the optimizer's temperature limit in °C, {MIN_TEMP}..{MAX_TEMP}.\r\n\
                  max_temp={}\r\n\
                  # max_mem_temp: the optimizer's HBM2 temperature limit in °C, {MIN_TEMP}..{MAX_MEM_TEMP}.\r\n\
-                 max_mem_temp={}\r\n",
-                self.ndiv, self.core_mhz, self.power_w, self.max_temp, self.max_mem_temp
+                 max_mem_temp={}\r\n\
+                 # profile: what the optimizer tunes for: llm (chat, text generation),\r\n\
+                 # balanced, or training (training, fine-tuning, image generation).\r\n\
+                 profile={}\r\n",
+                self.ndiv, self.core_mhz, self.power_w, self.max_temp, self.max_mem_temp, self.profile.key()
             )
         }
 

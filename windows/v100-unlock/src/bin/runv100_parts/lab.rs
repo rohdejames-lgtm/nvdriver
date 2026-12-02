@@ -52,6 +52,8 @@ struct Lab {
     bench: bool,
     optimize: bool,
     thorough: bool,
+    /// What the optimizer tunes for.
+    profile: tune::Profile,
     max_temp: u32,
     max_mem_temp: u32,
     /// Seconds left before Start presses itself; -1 once the user touched
@@ -91,6 +93,7 @@ const fn new_lab() -> Lab {
         bench: false,
         optimize: false,
         thorough: false,
+        profile: tune::Profile::Balanced,
         max_temp: DEFAULT_MAX_TEMP,
         max_mem_temp: DEFAULT_MAX_MEM_TEMP,
         countdown: COUNTDOWN_S,
@@ -142,6 +145,7 @@ struct Options {
     bench: bool,
     optimize: bool,
     thorough: bool,
+    profile: tune::Profile,
     max_temp: u32,
     max_mem_temp: u32,
 }
@@ -169,6 +173,7 @@ fn wait_for_start() -> Options {
                     bench: u.lab.bench,
                     optimize: u.lab.optimize,
                     thorough: u.lab.thorough,
+                    profile: u.lab.profile,
                     max_temp: u.lab.max_temp,
                     max_mem_temp: u.lab.max_mem_temp,
                 };
@@ -261,6 +266,21 @@ struct Watch {
     core_sum: f64,
     samples: u32,
     too_hot: bool,
+    /// (seconds, hottest GPU °C, hottest HBM °C) every sample, for [`tune::settle`].
+    trace: Vec<(f64, f64, Option<f64>)>,
+    /// Protective throttle reasons seen (see gpu::THROTTLE_PROTECT).
+    protect: u64,
+    /// Samples held at the power limit.
+    power_capped: u32,
+}
+
+impl Watch {
+    /// Where the GPU and HBM temperatures were heading, °C.
+    fn settle(&self) -> (Option<f64>, Option<f64>) {
+        let gpu: Vec<(f64, f64)> = self.trace.iter().map(|(t, g, _)| (*t, *g)).collect();
+        let hbm: Vec<(f64, f64)> = self.trace.iter().filter_map(|(t, _, h)| h.map(|h| (*t, h))).collect();
+        (tune::settle(&gpu), tune::settle(&hbm))
+    }
 }
 
 /// Runs `work` on every card at once. Meanwhile samples NVML every 250 ms
@@ -298,6 +318,13 @@ fn monitored<T: Send>(
             let power = samples.iter().map(|s| s.power_w).fold(0.0, f64::max);
             let core = samples.iter().map(|s| s.core_mhz as f64).sum::<f64>() / samples.len().max(1) as f64;
             if !samples.is_empty() {
+                watch.trace.push((start.elapsed().as_secs_f64(), temp as f64, hbm.map(|h| h as f64)));
+                for s in &samples {
+                    watch.protect |= s.throttle & crate::gpu::THROTTLE_PROTECT;
+                }
+                if samples.iter().any(|s| s.throttle & crate::gpu::THROTTLE_POWER_CAP != 0) {
+                    watch.power_capped += 1;
+                }
                 watch.max_temp_c = watch.max_temp_c.max(temp);
                 watch.max_mem_temp_c = watch.max_mem_temp_c.max(hbm);
                 watch.power_sum += power;
@@ -464,6 +491,21 @@ fn parse_banks(out: &str) -> Option<Banks> {
         }
     }
     (b.cards > 0).then_some(b)
+}
+
+/// Re-reads the memory banks after a trial at `ndiv`. Some(why) when a PLL
+/// is no longer at the clock that was set, or a partition lost its lock.
+fn pll_backoff(ndiv: u8) -> Option<String> {
+    read_banks();
+    let b = ui().lab.banks.clone()?;
+    let want = 13.5 * ndiv as f64;
+    if let Some((i, m)) = b.pll.iter().enumerate().find(|(_, m)| (**m - want).abs() > 2.0) {
+        return Some(format!("HBM PLL {i} is at {m:.1} MHz after the load, not {want:.1}"));
+    }
+    if let Some(i) = b.locks.iter().position(|l| *l == Some(false)) {
+        return Some(format!("memory partition FB{i} lost its PLL lock"));
+    }
+    None
 }
 
 /// Reads the banks through the helper and shows them. Quiet: only the
@@ -635,6 +677,60 @@ fn bench_cli(args: &[String]) -> i32 {
     }
 }
 
+/// `RunV100 --load <file> [seconds]`: the optimizer's AI load at the
+/// current settings for `seconds` (default 60), written to a file: memory
+/// test coverage and result, read bandwidth, tensor throughput, the
+/// temperature trace and where it was heading, throttle reasons. Changes
+/// nothing (no clocks, no power), so it runs without the helper.
+fn load_cli(args: &[String]) -> i32 {
+    let path = args.first().cloned().unwrap_or_else(|| data_dir().join("load.txt").display().to_string());
+    let secs: u64 = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(60).clamp(10, 1800);
+    let text = match open_gpus() {
+        Err(e) => format!("error={e}\r\n"),
+        Ok(g) => {
+            let (results, watch) = monitored(&g, Some(Duration::from_secs(secs)), Temps { core: 88, hbm: MAX_MEM_TEMP }, crate::gpu::load);
+            let (settle, settle_hbm) = watch.settle();
+            let mut t = String::new();
+            for (card, r) in g.cards.iter().zip(&results) {
+                match r {
+                    Ok(r) => t += &format!(
+                        "card={} read_gbs={:.1} tensor_tflops={:.2} verified={} passes={} tested_gb={:.2} problem={}\r\n",
+                        card.dev.bus_id, r.bandwidth_gbs, r.tensor_tflops, r.verified, r.passes, r.tested_gb, r.problem
+                    ),
+                    Err(e) => t += &format!("card={} error={e}\r\n", card.dev.bus_id),
+                }
+            }
+            let n = watch.samples.max(1) as f64;
+            t += &format!(
+                "seconds={secs}\r\nmax_temp_c={}\r\nmax_mem_temp_c={}\r\nsettle_temp_c={}\r\nsettle_mem_temp_c={}\r\n\
+                 avg_power_w={:.1}\r\navg_core_mhz={:.0}\r\npower_capped_pct={}\r\nprotective_throttle={}\r\ntoo_hot={}\r\n",
+                watch.max_temp_c,
+                hbm_text(watch.max_mem_temp_c),
+                settle.map_or("unknown".into(), |v| format!("{v:.1}")),
+                settle_hbm.map_or("unknown".into(), |v| format!("{v:.1}")),
+                watch.power_sum / n,
+                watch.core_sum / n,
+                100 * watch.power_capped / watch.samples.max(1),
+                if watch.protect == 0 { "none".into() } else { crate::gpu::throttle_text(watch.protect) },
+                watch.too_hot,
+            );
+            t += "trace (s, GPU °C, HBM °C):\r\n";
+            for (sec, gpu, hbm) in watch.trace.iter().step_by(4) {
+                t += &format!("{sec:.1} {gpu:.0} {}\r\n", hbm.map_or("-".into(), |h| format!("{h:.0}")));
+            }
+            t
+        }
+    };
+    let debug = ui().debug.clone();
+    let ok = !text.starts_with("error=") && !text.contains("verified=false") && !text.contains(" error=");
+    let _ = std::fs::write(&path, format!("{text}\r\n{debug}"));
+    if ok {
+        0
+    } else {
+        2
+    }
+}
+
 // ==========================================================================
 // Optimizer
 // ==========================================================================
@@ -777,6 +873,8 @@ impl tune::Rig for WinRig<'_> {
             tensor_tflops: 0.0,
             max_temp_c: 0,
             max_mem_temp_c: 0,
+            settle_temp_c: 0,
+            settle_mem_temp_c: 0,
             avg_power_w: 0.0,
             avg_core_mhz: 0.0,
         };
@@ -815,6 +913,24 @@ impl tune::Rig for WinRig<'_> {
         let n = watch.samples.max(1) as f64;
         t.max_temp_c = watch.max_temp_c;
         t.max_mem_temp_c = watch.max_mem_temp_c.unwrap_or(0);
+        let (settle, settle_hbm) = watch.settle();
+        t.settle_temp_c = settle.map_or(0, |v| v.round() as u32);
+        t.settle_mem_temp_c = settle_hbm.map_or(0, |v| v.round() as u32);
+        let heading_hot = if settle.is_some_and(|v| v > self.temps.core as f64 + 0.5) {
+            Some(format!("GPU heading for {} °C (limit {})", t.settle_temp_c, self.temps.core))
+        } else if settle_hbm.is_some_and(|v| v > self.temps.hbm as f64 + 0.5) {
+            Some(format!("HBM heading for {} °C (limit {})", t.settle_mem_temp_c, self.temps.hbm))
+        } else if watch.protect != 0 {
+            Some(format!("the card throttled itself ({})", crate::gpu::throttle_text(watch.protect)))
+        } else {
+            None
+        };
+        let capped = 100 * watch.power_capped / watch.samples.max(1);
+        dbg(&format!(
+            "  settle: GPU {}, HBM {}; at the power limit {capped}% of the time",
+            settle.map_or("?".into(), |v| format!("{v:.0} °C")),
+            settle_hbm.map_or("?".into(), |v| format!("{v:.0} °C")),
+        ));
         t.avg_power_w = watch.power_sum / n;
         t.avg_core_mhz = watch.core_sum / n;
         t.bandwidth_gbs = f64::MAX;
@@ -823,6 +939,7 @@ impl tune::Rig for WinRig<'_> {
         for (card, r) in self.g.cards.iter().zip(&results) {
             match r {
                 Ok(r) => {
+                    dbg(&format!("  {}: {} passes over {:.1} GB, all words checked", card.dev.bus_id, r.passes, r.tested_gb));
                     t.bandwidth_gbs = t.bandwidth_gbs.min(r.bandwidth_gbs);
                     t.tensor_tflops = t.tensor_tflops.min(r.tensor_tflops);
                     if !r.verified && problem.is_none() {
@@ -847,9 +964,19 @@ impl tune::Rig for WinRig<'_> {
                 }
             }
         }
+        // the memory clock must still be where it was put: an HBM PLL that
+        // backed off under load is a failure, not a pass at a lower clock
+        if problem.is_none() && s.ndiv != self.stock && !stop_requested() {
+            if let Some(why) = pll_backoff(s.ndiv) {
+                problem = Some((Verdict::Errors, why));
+            }
+        }
         t.verdict = if stop_requested() {
             Verdict::Stopped
         } else if watch.too_hot {
+            Verdict::TooHot
+        } else if let Some(why) = heading_hot.filter(|_| problem.is_none()) {
+            say(&format!("  -> {why}"));
             Verdict::TooHot
         } else if let Some((verdict, why)) = problem {
             say(&format!("  -> {why}"));
@@ -925,6 +1052,7 @@ fn run_optimizer(g: &Gpus, opts: &Options) -> Result<Option<(tune::Trial, tune::
         g.nvml.power_limits(g.cards[0].nvml).ok_or("NVML cannot read the power limits")?;
     let (core_default, supported) = g.nvml.core_clocks(g.cards[0].nvml).ok_or("NVML cannot read the supported core clocks")?;
     let limits = tune::Limits {
+        profile: opts.profile,
         ndivs: tune::Limits::ndiv_ladder(stock),
         cores: tune::core_ladder(&supported, core_default, 6),
         power_default_w: power_default,
@@ -932,7 +1060,8 @@ fn run_optimizer(g: &Gpus, opts: &Options) -> Result<Option<(tune::Trial, tune::
         power_max_w: power_max,
     };
     say(&format!(
-        "Optimizer: max GPU {} °C, HBM {} °C, {}. Memory NDIV {:?} (stock {stock}), core {:?} MHz, power {power_min}..{power_max} W (default {power_default} W)",
+        "Optimizer for {}: max GPU {} °C, HBM {} °C, {}. Memory NDIV {:?} (stock {stock}), core {:?} MHz, power {power_min}..{power_max} W (default {power_default} W)",
+        opts.profile.label(),
         temps.core,
         temps.hbm,
         if opts.thorough { "thorough" } else { "quick" },
@@ -950,7 +1079,7 @@ fn run_optimizer(g: &Gpus, opts: &Options) -> Result<Option<(tune::Trial, tune::
         l.limit[T_HBM] = Some(temps.hbm as f64);
         l.limit[T_POWER] = Some(power_default as f64);
         l.full[T_POWER] = (power_max as f64).max(TUBE_FULL[T_POWER]);
-        l.score_label = "best, % of stock".into();
+        l.score_label = format!("best, % of stock · {}", opts.profile.key());
     });
     let (trial_s, soak_s) = if opts.thorough { (THOROUGH_TRIAL_S, THOROUGH_SOAK_S) } else { (TRIAL_S, SOAK_S) };
     let mut rig = WinRig {
@@ -967,7 +1096,7 @@ fn run_optimizer(g: &Gpus, opts: &Options) -> Result<Option<(tune::Trial, tune::
     };
     let mut best_score = 0.0f64;
     let mut report = |t: &tune::Trial, phase: tune::Phase, base: &tune::Trial| {
-        let score = tune::score(t, base);
+        let score = tune::score_for(t, base, opts.profile);
         let pass = t.verdict == tune::Verdict::Pass;
         if pass {
             best_score = best_score.max(score);
@@ -1005,7 +1134,7 @@ fn run_optimizer(g: &Gpus, opts: &Options) -> Result<Option<(tune::Trial, tune::
             Ok(None)
         }
         Ok(out) => {
-            let score = tune::score(&out.best, &out.baseline);
+            let score = limits.score(&out.best, &out.baseline);
             say(&format!(
                 "Best: {} -> AI score {score:.0} (stock = 100), hottest GPU {} °C, HBM {}, {} trials",
                 setting_text(&out.best.setting),
@@ -1084,6 +1213,7 @@ const ID_START: i32 = 34;
 const ID_STOP: i32 = 35;
 const ID_THOROUGH: i32 = 36;
 const ID_HBM: i32 = 37;
+const ID_PROFILE: i32 = 38;
 const TIMER_ANIM: usize = 1;
 const TIMER_COUNT: usize = 2;
 const EN_SETFOCUS: u32 = 0x0100;
@@ -1096,10 +1226,11 @@ const LW: i32 = 660;
 const RX: i32 = 680;
 const RR: i32 = CHIP_X - 20;
 const OPT_Y: i32 = 194;
-const TEMP_ROW_Y: i32 = OPT_Y + 98;
-const TUBE_TOP: i32 = 392;
-const TUBE_BOTTOM: i32 = 552;
-const SCORE_Y: i32 = 604;
+const PROFILE_Y: i32 = OPT_Y + 96;
+const TEMP_ROW_Y: i32 = OPT_Y + 130;
+const TUBE_TOP: i32 = 424;
+const TUBE_BOTTOM: i32 = 556;
+const SCORE_Y: i32 = 610;
 // Third column: the chip picture and the memory banks.
 const CHIP_X: i32 = 1060;
 const CHIP_R: i32 = CW - 20;
@@ -1116,7 +1247,8 @@ fn create_lab_controls(make: MakeChild, g: &Gdi) {
         let edit = make("EDIT", &value.to_string(), WS_TABSTOP | ES_NUMBER_ | ES_CENTER_, x + 4, TEMP_ROW_Y + 5, 44, 22, id, g.bold);
         unsafe { SendMessageW(edit, EM_SETLIMITTEXT, 2, 0) };
     }
-    make("BUTTON", "Start", button, RX, OPT_Y + 134, RR - RX, 34, ID_START, g.bold);
+    make("BUTTON", "", button, RX, PROFILE_Y, RR - RX, 30, ID_PROFILE, g.body);
+    make("BUTTON", "Start", button, RX, OPT_Y + 166, RR - RX, 34, ID_START, g.bold);
     make("BUTTON", "Stop", button, RX, BUTTON_Y, 120, 34, ID_STOP, g.bold);
 }
 
@@ -1138,7 +1270,7 @@ fn apply_lab_update(hwnd: HWND) {
     };
     let options = mode == LabMode::Options;
     unsafe {
-        for id in [ID_BENCH, ID_OPT, ID_THOROUGH, ID_TEMP, ID_HBM, ID_START] {
+        for id in [ID_BENCH, ID_OPT, ID_THOROUGH, ID_PROFILE, ID_TEMP, ID_HBM, ID_START] {
             ShowWindow(child(id), if options { SW_SHOW } else { SW_HIDE });
         }
         let running = matches!(mode, LabMode::Bench | LabMode::Optimize);
@@ -1152,7 +1284,7 @@ fn apply_lab_update(hwnd: HWND) {
             let t = wide(&mem_temp.to_string());
             SetWindowTextW(child(ID_HBM), t.as_ptr());
         }
-        for id in [ID_BENCH, ID_OPT, ID_THOROUGH, ID_START, ID_STOP] {
+        for id in [ID_BENCH, ID_OPT, ID_THOROUGH, ID_PROFILE, ID_START, ID_STOP] {
             InvalidateRect(child(id), std::ptr::null(), 0);
         }
         let r = lab_rect();
@@ -1176,6 +1308,13 @@ fn lab_command(hwnd: HWND, id: i32, code: u32) -> bool {
                     ID_OPT => l.optimize = !l.optimize,
                     _ => l.thorough = !l.thorough,
                 }
+                l.countdown = -1;
+            });
+            true
+        }
+        ID_PROFILE => {
+            lab(|l| {
+                l.profile = l.profile.next();
                 l.countdown = -1;
             });
             true
@@ -1236,8 +1375,13 @@ fn start_lab(hwnd: HWND) {
     let line = {
         let u = ui();
         format!(
-            "options: benchmark {}, optimize {}, thorough {}, max GPU {} °C, max HBM {} °C",
-            u.lab.bench, u.lab.optimize, u.lab.thorough, u.lab.max_temp, u.lab.max_mem_temp
+            "options: benchmark {}, optimize {}, thorough {}, profile {}, max GPU {} °C, max HBM {} °C",
+            u.lab.bench,
+            u.lab.optimize,
+            u.lab.thorough,
+            u.lab.profile.key(),
+            u.lab.max_temp,
+            u.lab.max_mem_temp
         )
     };
     dbg(&line);
@@ -1321,6 +1465,22 @@ fn draw_lab_button(item: &DRAWITEMSTRUCT, g: &Gdi) -> bool {
             let tr = RECT { left: track.right + s(12), top: r.top, right: r.right, bottom: r.bottom };
             text(hdc, &label, tr, if on { g.bold } else { g.body }, rgb(if on { TEXT } else { MUTED }),
                 DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+            true
+        }
+        ID_PROFILE => {
+            let (profile, active) = {
+                let u = ui();
+                (u.lab.profile, u.lab.optimize)
+            };
+            fill(hdc, r, rgb(PANEL));
+            let face = if down { (34, 38, 46) } else { LOG_BG };
+            rounded(hdc, r, s(8), rgb(face), rgb((70, 76, 88)));
+            let pad = RECT { left: r.left + s(12), right: r.right - s(12), ..r };
+            text(hdc, "Tune for", pad, g.body, rgb(MUTED), DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+            let mid = RECT { left: r.left + s(84), ..pad };
+            text(hdc, profile.label(), mid, g.bold, rgb(if active { TEXT } else { MUTED }),
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+            text(hdc, "change ›", pad, g.small, rgb(GOLD), DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
             true
         }
         ID_START => {

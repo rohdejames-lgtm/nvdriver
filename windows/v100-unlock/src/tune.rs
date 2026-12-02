@@ -3,21 +3,36 @@
 //! The search never starts high: it measures stock first, then walks up one
 //! knob at a time, keeping a step only if it passed every check.
 //!
+//! 0. Cooling: if stock itself runs over the temperature limit (common with
+//!    air coolers on a passive card), the power limit steps down until the
+//!    card stays under it, and the search starts from there instead of
+//!    giving up.
 //! 1. Memory: HBM2 NDIV up the ladder (65, 69, 72, 75, 78, 80, 82) at stock
-//!    core clock and power. The first failure ends the walk. If the failure
-//!    was an error (ECC, a data mismatch or a refused clock change) rather
-//!    than heat, the result steps back one more notch as daily headroom.
+//!    core clock. At the first failure the gap to the last good step is
+//!    walked one NDIV (13.5 MHz) at a time to find the exact edge. If the
+//!    failure was an error (ECC, a data mismatch or a refused clock change)
+//!    rather than heat, the result keeps one NDIV below the highest clock
+//!    that passed, as daily headroom.
 //! 2. Core: NVIDIA application clocks up from the default, at the chosen
 //!    memory clock. Heat or errors end the walk.
 //! 3. Power: if the core walk was stopped by heat, lower power limits are
 //!    tried at the next core clock (less heat, often more net speed). If it
 //!    was not, and the card allows a higher limit, higher limits are tried.
-//! 4. Soak: the winner runs much longer. If it fails, the core clock and
-//!    then the memory clock step down until a soak passes.
+//! 4. Pick: the fastest setting, except that among settings within
+//!    [`EFFICIENT_WITHIN`] points of it the one with the least power, then
+//!    the lowest memory clock, then the lowest core clock wins: the same
+//!    speed for less heat and less stress.
+//! 5. Soak: the pick runs much longer. If it fails, the core clock and then
+//!    the memory clock step down until a soak passes.
 //!
-//! "Fastest for AI" is the geometric mean of memory bandwidth (LLM token
-//! generation is bandwidth-bound) and FP16 tensor throughput (prompt
-//! processing and training are compute-bound), relative to stock.
+//! "Fastest for AI" depends on the work, so the score is a weighted
+//! geometric mean of memory bandwidth (LLM token generation reads every
+//! weight once per token, so it is bandwidth-bound) and FP16 tensor
+//! throughput (prompt processing, training and image generation are
+//! compute-bound), relative to stock: see [`Profile`].
+//!
+//! A trial's temperature verdict is judged on where the temperature is
+//! heading, not only on the hottest reading of a short run: see [`settle`].
 //!
 //! The hardware side is behind [`Rig`], so the search is tested without a GPU.
 
@@ -59,6 +74,10 @@ pub struct Trial {
     pub max_temp_c: u32,
     /// Hottest HBM2 reading, °C; 0 if the card does not report it.
     pub max_mem_temp_c: u32,
+    /// Where the GPU temperature was heading ([`settle`]), °C; 0 if unknown.
+    pub settle_temp_c: u32,
+    /// Where the HBM2 temperature was heading, °C; 0 if unknown.
+    pub settle_mem_temp_c: u32,
     /// Average board power, W.
     pub avg_power_w: f64,
     /// Average core clock, MHz.
@@ -75,9 +94,68 @@ pub enum Phase {
     Soak,
 }
 
+/// What the user will run, which sets how much memory bandwidth counts
+/// against tensor throughput in the score.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Profile {
+    /// LLM chat and text generation: token generation streams every weight
+    /// from memory once per token, so bandwidth dominates.
+    Llm,
+    /// Both, equally.
+    #[default]
+    Balanced,
+    /// Training, fine-tuning, image and video generation: large matrix
+    /// multiplies on the tensor cores dominate.
+    Training,
+}
+
+impl Profile {
+    pub const ALL: [Profile; 3] = [Profile::Llm, Profile::Balanced, Profile::Training];
+
+    /// The share of the score that memory bandwidth carries; the rest is
+    /// tensor throughput.
+    pub fn bandwidth_weight(self) -> f64 {
+        match self {
+            Profile::Llm => 0.75,
+            Profile::Balanced => 0.5,
+            Profile::Training => 0.25,
+        }
+    }
+
+    /// The config file word.
+    pub fn key(self) -> &'static str {
+        match self {
+            Profile::Llm => "llm",
+            Profile::Balanced => "balanced",
+            Profile::Training => "training",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Profile> {
+        Profile::ALL.into_iter().find(|p| p.key() == key.trim().to_ascii_lowercase())
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Profile::Llm => "LLMs: chat and text generation",
+            Profile::Balanced => "Balanced: LLMs and training",
+            Profile::Training => "Training and image generation",
+        }
+    }
+
+    pub fn next(self) -> Profile {
+        match self {
+            Profile::Llm => Profile::Balanced,
+            Profile::Balanced => Profile::Training,
+            Profile::Training => Profile::Llm,
+        }
+    }
+}
+
 /// What the search may try.
 #[derive(Clone, Debug)]
 pub struct Limits {
+    pub profile: Profile,
     /// NDIV ladder, ascending, starting at stock (65).
     pub ndivs: Vec<u8>,
     /// Core clocks, ascending, starting at the default application clock.
@@ -93,6 +171,12 @@ pub const POWER_STEP_W: u32 = 25;
 pub const POWER_STEPS: u32 = 3;
 /// Soak attempts before giving up and keeping stock.
 pub const SOAK_ATTEMPTS: usize = 4;
+/// A step must beat the best so far by this many score points to count;
+/// smaller differences are measurement noise.
+pub const NOISE: f64 = 0.5;
+/// Settings this close to the fastest (score points, about 1%) count as
+/// equally fast, and the cheapest of them is kept.
+pub const EFFICIENT_WITHIN: f64 = 1.0;
 
 impl Limits {
     /// The HBM NDIV ladder used by the optimizer.
@@ -109,6 +193,11 @@ impl Limits {
     pub fn stock(&self) -> Setting {
         Setting { ndiv: self.ndivs[0], core_mhz: self.cores[0], power_w: self.power_default_w }
     }
+
+    /// AI score of `t` against `base` for this search's profile.
+    pub fn score(&self, t: &Trial, base: &Trial) -> f64 {
+        score_for(t, base, self.profile)
+    }
 }
 
 /// Runs one setting on the hardware and reports how it went. A soak runs
@@ -117,12 +206,60 @@ pub trait Rig {
     fn trial(&mut self, setting: Setting, phase: Phase) -> Trial;
 }
 
-/// AI score of `t` relative to `base`: 100 = stock.
+/// Balanced AI score of `t` relative to `base`: 100 = stock.
 pub fn score(t: &Trial, base: &Trial) -> f64 {
-    if base.bandwidth_gbs <= 0.0 || base.tensor_tflops <= 0.0 {
+    score_for(t, base, Profile::Balanced)
+}
+
+/// AI score of `t` relative to `base` for `profile`: 100 = stock. A
+/// weighted geometric mean, so a 10% gain in either counts in proportion
+/// to its weight whatever the units.
+pub fn score_for(t: &Trial, base: &Trial, profile: Profile) -> f64 {
+    weighted(t.bandwidth_gbs, t.tensor_tflops, base.bandwidth_gbs, base.tensor_tflops, profile)
+}
+
+/// The score formula on raw numbers.
+pub fn weighted(bw: f64, tensor: f64, bw0: f64, tensor0: f64, profile: Profile) -> f64 {
+    if bw0 <= 0.0 || tensor0 <= 0.0 || bw <= 0.0 || tensor <= 0.0 {
         return 0.0;
     }
-    100.0 * ((t.bandwidth_gbs / base.bandwidth_gbs) * (t.tensor_tflops / base.tensor_tflops)).sqrt()
+    let w = profile.bandwidth_weight();
+    100.0 * (bw / bw0).powf(w) * (tensor / tensor0).powf(1.0 - w)
+}
+
+/// Where a temperature that is still climbing will settle, from samples
+/// of (seconds, °C) taken while a constant load runs.
+///
+/// A card under constant power heats like a first-order system,
+/// T(t) = T∞ − (T∞ − T₀)·e^(−t/τ). The later two thirds of the run are cut
+/// into three equal windows; with their means T₁, T₂, T₃ the ratio
+/// r = (T₃ − T₂)/(T₂ − T₁) is e^(−Δ/τ), and T∞ = T₃ + (T₃ − T₂)·r/(1 − r).
+/// r is capped at 0.9 (very slow heating looks like a straight line in a
+/// short run, and the cap keeps one noisy window from predicting a
+/// runaway) and the predicted rise at 25 °C. Falling or flat temperatures
+/// settle at the last window. None with fewer than 12 samples over 9 s.
+pub fn settle(trace: &[(f64, f64)]) -> Option<f64> {
+    let (first, last) = (trace.first()?.0, trace.last()?.0);
+    if trace.len() < 12 || last - first < 9.0 {
+        return None;
+    }
+    let from = first + (last - first) / 3.0;
+    let width = (last - from) / 3.0;
+    let mean = |k: usize| {
+        let (a, b) = (from + width * k as f64, from + width * (k + 1) as f64);
+        let v: Vec<f64> = trace.iter().filter(|(t, _)| *t >= a && (*t < b || k == 2)).map(|(_, c)| *c).collect();
+        (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
+    };
+    let (t1, t2, t3) = (mean(0)?, mean(1)?, mean(2)?);
+    let (d1, d2) = (t2 - t1, t3 - t2);
+    let peak = trace.iter().map(|(_, c)| *c).fold(f64::MIN, f64::max);
+    if d2 <= 0.05 || d1 <= 0.05 {
+        // flat, falling, or a step: no further climb to predict
+        return Some(t3.max(trace.last()?.1).min(peak.max(t3)));
+    }
+    let r = (d2 / d1).min(0.9);
+    let rise = (d2 * r / (1.0 - r)).min(25.0);
+    Some(t3 + rise)
 }
 
 /// The search result.
@@ -136,8 +273,9 @@ pub struct Outcome {
     pub stopped: bool,
 }
 
-/// Runs the search. `report` sees every trial as it finishes.
-/// Fails only when stock itself does not pass (then nothing can be tuned).
+/// Runs the search. `report` sees every trial as it finishes, with the
+/// trial the scores are relative to.
+/// Fails only when no setting, stock or cooled, passes (then nothing can be tuned).
 pub fn optimize(
     rig: &mut dyn Rig,
     limits: &Limits,
@@ -152,38 +290,96 @@ pub fn optimize(
     };
 
     let base = run(rig, limits.stock(), Phase::Baseline, &mut trials, None);
-    if base.verdict != Verdict::Pass {
-        return Err(base);
-    }
-    let done = |best: Trial, trials: Vec<Trial>, stopped: bool| Ok(Outcome { baseline: base, best, trials, stopped });
-    let better = |t: &Trial, than: &Trial| score(t, &base) > score(than, &base) + 0.5;
+    let stop = |best: Trial, trials: Vec<Trial>| Ok(Outcome { baseline: base, best, trials, stopped: true });
 
-    // 1. memory
-    let mut passed = vec![base];
+    // 0. cooling: too hot at stock -> less power until it fits
+    let start = match base.verdict {
+        Verdict::Pass => base,
+        Verdict::TooHot => {
+            let mut found = None;
+            let mut power = base.setting.power_w;
+            while power >= limits.power_min_w + POWER_STEP_W {
+                power -= POWER_STEP_W;
+                let t = run(rig, Setting { power_w: power, ..base.setting }, Phase::Power, &mut trials, Some(&base));
+                match t.verdict {
+                    Verdict::Pass => {
+                        found = Some(t);
+                        break;
+                    }
+                    Verdict::TooHot => {}
+                    Verdict::Stopped => return stop(base, trials),
+                    _ => break,
+                }
+            }
+            match found {
+                Some(t) => t,
+                None => return Err(base),
+            }
+        }
+        _ => return Err(base),
+    };
+    // Scores are relative to stock's measured speed even when stock ran too
+    // hot: a cooled setting honestly shows as under 100.
+    let reference = if base.bandwidth_gbs > 0.0 && base.tensor_tflops > 0.0 { base } else { start };
+    let done = |best: Trial, trials: Vec<Trial>, stopped: bool| Ok(Outcome { baseline: reference, best, trials, stopped });
+    let sc = |t: &Trial| limits.score(t, &reference);
+    let better = |t: &Trial, than: &Trial| sc(t) > sc(than) + NOISE;
+    // every passing trial the pick may choose from
+    let mut eligible = vec![start];
+
+    // 1. memory: the ladder, then the exact edge one NDIV at a time
+    let mut passed = vec![start];
     let mut failure = None;
-    for &ndiv in limits.ndivs.iter().filter(|&&n| n > base.setting.ndiv) {
-        let t = run(rig, Setting { ndiv, ..base.setting }, Phase::Memory, &mut trials, Some(&base));
+    for &ndiv in limits.ndivs.iter().filter(|&&n| n > start.setting.ndiv) {
+        let t = run(rig, Setting { ndiv, ..start.setting }, Phase::Memory, &mut trials, Some(&reference));
         match t.verdict {
             Verdict::Pass => passed.push(t),
-            Verdict::Stopped => return done(base, trials, true),
+            Verdict::Stopped => return done(start, trials, true),
             other => {
-                failure = Some(other);
+                failure = Some((ndiv, other));
                 break;
             }
         }
     }
-    if matches!(failure, Some(Verdict::Errors | Verdict::Unstable)) && passed.len() > 1 {
-        passed.pop(); // one notch of headroom below the first error
+    if let Some((failed_at, _)) = failure {
+        let top = passed.last().expect("start passed").setting.ndiv;
+        for ndiv in top + 1..failed_at {
+            let t = run(rig, Setting { ndiv, ..start.setting }, Phase::Memory, &mut trials, Some(&reference));
+            match t.verdict {
+                Verdict::Pass => passed.push(t),
+                Verdict::Stopped => return done(start, trials, true),
+                other => {
+                    failure = Some((ndiv, other));
+                    break;
+                }
+            }
+        }
     }
-    let mut best = passed.iter().copied().fold(base, |b, t| if better(&t, &b) { t } else { b });
+    if matches!(failure, Some((_, Verdict::Errors | Verdict::Unstable))) && passed.len() > 1 {
+        // one NDIV of headroom below the highest clock that passed
+        let keep = passed.last().expect("start passed").setting.ndiv - 1;
+        passed.retain(|t| t.setting.ndiv <= keep);
+        let measured = passed.last().map(|t| t.setting.ndiv);
+        if keep > start.setting.ndiv && measured != Some(keep) {
+            let t = run(rig, Setting { ndiv: keep, ..start.setting }, Phase::Memory, &mut trials, Some(&reference));
+            match t.verdict {
+                Verdict::Pass => passed.push(t),
+                Verdict::Stopped => return done(start, trials, true),
+                _ => {}
+            }
+        }
+    }
+    eligible.extend(passed.iter().skip(1).copied());
+    let mut best = passed.iter().copied().fold(start, |b, t| if better(&t, &b) { t } else { b });
     let memory = best.setting;
 
     // 2. core
     let mut too_hot_at = None;
     for &core in limits.cores.iter().filter(|&&c| c > memory.core_mhz) {
-        let t = run(rig, Setting { core_mhz: core, ..memory }, Phase::Core, &mut trials, Some(&base));
+        let t = run(rig, Setting { core_mhz: core, ..memory }, Phase::Core, &mut trials, Some(&reference));
         match t.verdict {
             Verdict::Pass => {
+                eligible.push(t);
                 if better(&t, &best) {
                     best = t;
                 }
@@ -199,15 +395,16 @@ pub fn optimize(
 
     // 3. power
     if let Some(core) = too_hot_at {
-        let mut power = limits.power_default_w;
+        let mut power = best.setting.power_w;
         for _ in 0..POWER_STEPS {
             power = power.saturating_sub(POWER_STEP_W);
             if power < limits.power_min_w {
                 break;
             }
-            let t = run(rig, Setting { core_mhz: core, power_w: power, ..best.setting }, Phase::Power, &mut trials, Some(&base));
+            let t = run(rig, Setting { core_mhz: core, power_w: power, ..best.setting }, Phase::Power, &mut trials, Some(&reference));
             match t.verdict {
                 Verdict::Pass => {
+                    eligible.push(t);
                     if better(&t, &best) {
                         best = t;
                     }
@@ -217,16 +414,21 @@ pub fn optimize(
                 _ => {}
             }
         }
-    } else if limits.power_max_w > limits.power_default_w {
-        let mut power = limits.power_default_w;
+    } else if limits.power_max_w > best.setting.power_w && start.setting.power_w >= limits.power_default_w {
+        // (a card cooled in step 0 already ran too hot at more power)
+        let mut power = best.setting.power_w;
         for _ in 0..POWER_STEPS {
             power = (power + POWER_STEP_W).min(limits.power_max_w);
-            let t = run(rig, Setting { power_w: power, ..best.setting }, Phase::Power, &mut trials, Some(&base));
+            let t = run(rig, Setting { power_w: power, ..best.setting }, Phase::Power, &mut trials, Some(&reference));
             match t.verdict {
-                Verdict::Pass if better(&t, &best) => best = t,
-                Verdict::Pass => break, // no gain from more power
+                Verdict::Pass => eligible.push(t),
                 Verdict::Stopped => return done(best, trials, true),
                 _ => break,
+            }
+            if better(&t, &best) {
+                best = t;
+            } else {
+                break; // no gain from more power
             }
             if power == limits.power_max_w {
                 break;
@@ -234,23 +436,39 @@ pub fn optimize(
         }
     }
 
-    // 4. soak, stepping down until one passes
-    let mut candidate = best.setting;
+    // 4. pick: the cheapest of the settings as fast as the fastest
+    let pick = pick(&eligible, |t| sc(t)).unwrap_or(best);
+
+    // 5. soak, stepping down until one passes
+    let mut candidate = pick.setting;
     for _ in 0..SOAK_ATTEMPTS {
-        if candidate == base.setting {
+        if candidate == start.setting && start.setting == base.setting {
             break;
         }
-        let t = run(rig, candidate, Phase::Soak, &mut trials, Some(&base));
+        let t = run(rig, candidate, Phase::Soak, &mut trials, Some(&reference));
         match t.verdict {
             Verdict::Pass => return done(t, trials, false),
-            Verdict::Stopped => return done(base, trials, true),
+            Verdict::Stopped => return done(start, trials, true),
             _ => candidate = step_down(candidate, limits),
         }
     }
-    done(base, trials, false)
+    done(start, trials, false)
 }
 
-/// One notch down: core clock first, then memory, then power back to default.
+/// Among `passed`, the fastest by `score`, except that any within
+/// [`EFFICIENT_WITHIN`] of it with less power, then a lower memory clock,
+/// then a lower core clock is preferred.
+pub fn pick(passed: &[Trial], score: impl Fn(&Trial) -> f64) -> Option<Trial> {
+    let top = passed.iter().map(&score).fold(f64::MIN, f64::max);
+    passed
+        .iter()
+        .filter(|t| score(t) >= top - EFFICIENT_WITHIN)
+        .min_by_key(|t| (t.setting.power_w, t.setting.ndiv, t.setting.core_mhz))
+        .copied()
+}
+
+/// One notch down: core clock first, then memory, then power: a raised
+/// limit back to default, a default or lowered one one step lower (less heat).
 pub fn step_down(s: Setting, limits: &Limits) -> Setting {
     if let Some(&core) = limits.cores.iter().rev().find(|&&c| c < s.core_mhz) {
         return Setting { core_mhz: core, ..s };
@@ -258,7 +476,10 @@ pub fn step_down(s: Setting, limits: &Limits) -> Setting {
     if let Some(&ndiv) = limits.ndivs.iter().rev().find(|&&n| n < s.ndiv) {
         return Setting { ndiv, ..s };
     }
-    Setting { power_w: limits.power_default_w, ..s }
+    if s.power_w > limits.power_default_w {
+        return Setting { power_w: limits.power_default_w, ..s };
+    }
+    Setting { power_w: s.power_w.saturating_sub(POWER_STEP_W).max(limits.power_min_w), ..s }
 }
 
 /// Up to `count` core clocks from `supported`: the default, the highest, and
@@ -343,6 +564,8 @@ mod tests {
                 tensor_tflops: 90.0 * core / 1230.0,
                 max_temp_c: temp,
                 max_mem_temp_c: 0,
+                settle_temp_c: temp,
+                settle_mem_temp_c: 0,
                 avg_power_w: s.power_w as f64,
                 avg_core_mhz: core,
             }
@@ -368,6 +591,7 @@ mod tests {
 
     fn limits() -> Limits {
         Limits {
+            profile: Profile::Balanced,
             ndivs: Limits::NDIV_LADDER.to_vec(),
             cores: vec![1230, 1290, 1335, 1380],
             power_default_w: 250,
@@ -392,12 +616,24 @@ mod tests {
     }
 
     #[test]
-    fn memory_errors_leave_one_notch_of_headroom() {
+    fn memory_errors_find_the_exact_edge_and_keep_one_ndiv_of_headroom() {
         let mut rig = Fake::new();
-        rig.errors_above_ndiv = 78; // 80 fails
+        rig.errors_above_ndiv = 78; // 79 and up fail
         let out = search(&mut rig);
-        assert_eq!(out.best.setting.ndiv, 75);
+        let memory: Vec<u8> = rig.log.iter().filter(|(_, p)| *p == Phase::Memory).map(|(s, _)| s.ndiv).collect();
+        assert_eq!(memory, vec![69, 72, 75, 78, 80, 79, 77], "ladder, the gap, then the headroom step");
+        assert_eq!(out.best.setting.ndiv, 77);
         assert!(!rig.log.iter().any(|(s, _)| s.ndiv == 82), "never tries above the first failure");
+    }
+
+    #[test]
+    fn headroom_already_measured_is_not_run_again() {
+        let mut rig = Fake::new();
+        rig.errors_above_ndiv = 73; // 75 fails, then 74 fails: keep 72
+        let out = search(&mut rig);
+        let memory: Vec<u8> = rig.log.iter().filter(|(_, p)| *p == Phase::Memory).map(|(s, _)| s.ndiv).collect();
+        assert_eq!(memory, vec![69, 72, 75, 73, 74]);
+        assert_eq!(out.best.setting.ndiv, 72);
     }
 
     #[test]
@@ -444,11 +680,97 @@ mod tests {
     }
 
     #[test]
-    fn a_card_too_hot_at_stock_is_not_tuned() {
+    fn a_card_too_hot_at_stock_lowers_power_until_it_fits() {
         let mut rig = Fake::new();
-        rig.max_temp = 50;
+        rig.max_temp = 50; // 150 W is the first that stays under
+        let out = search(&mut rig);
+        assert_eq!(rig.log[1], (Setting { power_w: 225, ..limits().stock() }, Phase::Power));
+        assert!(out.best.setting.power_w <= 150);
+        assert!(out.best.max_temp_c <= 50);
+        assert_eq!(out.best.verdict, Verdict::Pass);
+        assert_eq!(out.baseline.setting, limits().stock(), "scores stay relative to stock's own speed");
+        let cooled = rig.log.iter().position(|(s, p)| *p == Phase::Power && s.power_w == 150).unwrap();
+        assert!(rig.log[cooled + 1..].iter().all(|(s, _)| s.power_w <= 150), "never back to the hot power limit");
+    }
+
+    #[test]
+    fn a_card_too_hot_even_at_minimum_power_is_not_tuned() {
+        let mut rig = Fake::new();
+        rig.max_temp = 20;
         assert!(optimize(&mut rig, &limits(), &mut |_, _, _| {}).is_err());
-        assert_eq!(rig.log.len(), 1);
+        assert!(rig.log.iter().all(|(s, _)| s.ndiv == 65), "no clock is raised");
+    }
+
+    #[test]
+    fn profiles_weigh_bandwidth_and_tensor() {
+        let t = |bw: f64, tc: f64| Trial {
+            setting: limits().stock(),
+            verdict: Verdict::Pass,
+            bandwidth_gbs: bw,
+            tensor_tflops: tc,
+            max_temp_c: 60,
+            max_mem_temp_c: 0,
+            settle_temp_c: 60,
+            settle_mem_temp_c: 0,
+            avg_power_w: 250.0,
+            avg_core_mhz: 1230.0,
+        };
+        let base = t(800.0, 90.0);
+        let mem = t(960.0, 88.0); // +20% bandwidth, -2% tensor
+        let llm = score_for(&mem, &base, Profile::Llm);
+        let bal = score_for(&mem, &base, Profile::Balanced);
+        let train = score_for(&mem, &base, Profile::Training);
+        assert!(llm > bal && bal > train);
+        assert!((score_for(&base, &base, Profile::Llm) - 100.0).abs() < 1e-9);
+        assert!((bal - 100.0 * (1.2f64 * (88.0 / 90.0)).sqrt()).abs() < 1e-9);
+        assert_eq!(Profile::from_key(" LLM "), Some(Profile::Llm));
+        assert_eq!(Profile::Training.next(), Profile::Llm);
+    }
+
+    #[test]
+    fn the_pick_prefers_less_power_at_the_same_speed() {
+        let mk = |power_w: u32, ndiv: u8, bw: f64| Trial {
+            setting: Setting { ndiv, core_mhz: 1230, power_w },
+            verdict: Verdict::Pass,
+            bandwidth_gbs: bw,
+            tensor_tflops: 90.0,
+            max_temp_c: 60,
+            max_mem_temp_c: 0,
+            settle_temp_c: 60,
+            settle_mem_temp_c: 0,
+            avg_power_w: power_w as f64,
+            avg_core_mhz: 1230.0,
+        };
+        let a = mk(250, 78, 960.0);
+        let b = mk(225, 78, 958.0); // within noise of a, 25 W less
+        let c = mk(200, 72, 880.0); // clearly slower
+        let score = |t: &Trial| 100.0 * t.bandwidth_gbs / 800.0;
+        assert_eq!(pick(&[a, b, c], score).unwrap().setting, b.setting);
+        assert_eq!(pick(&[a, c], score).unwrap().setting, a.setting);
+    }
+
+    #[test]
+    fn settle_predicts_where_heating_ends() {
+        // tau 60 s from 40 °C to 80 °C, sampled 4 times a second
+        let heat = |secs: f64| -> Vec<(f64, f64)> {
+            (0..(secs * 4.0) as usize).map(|i| {
+                let t = i as f64 / 4.0;
+                (t, (40.0 + 40.0 * (1.0 - (-t / 60.0f64).exp())).round())
+            }).collect()
+        };
+        let short = settle(&heat(25.0)).unwrap();
+        assert!(short > 70.0 && short < 84.0, "25 s run predicts {short}");
+        assert!(heat(25.0).last().unwrap().1 < 58.0, "while the reading itself is still far below");
+        let long = settle(&heat(120.0)).unwrap();
+        assert!((long - 80.0).abs() < 3.0, "120 s run predicts {long}");
+        // a flat card settles where it is
+        let flat: Vec<(f64, f64)> = (0..100).map(|i| (i as f64 / 4.0, 61.0)).collect();
+        assert_eq!(settle(&flat), Some(61.0));
+        // too little data
+        assert_eq!(settle(&heat(5.0)), None);
+        // a runaway is capped at 25 °C over the last window
+        let line: Vec<(f64, f64)> = (0..100).map(|i| (i as f64 / 4.0, 40.0 + i as f64)).collect();
+        assert!(settle(&line).unwrap() <= 40.0 + 99.0 + 25.0);
     }
 
     #[test]
