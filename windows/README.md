@@ -101,6 +101,32 @@ bcdedit /set testsigning off                       # then reboot
 A reboot always returns stock clocks. The helper writes nothing to the card's
 firmware.
 
+## Safety design and independent review
+
+A separate reviewer read the helper, the Windows backend and the scripts
+before anything was loaded. Every finding was fixed:
+
+* BAR0 is accepted only as a 32-bit, 16 MiB-aligned window below 4 GiB
+  that is not RAM. The chip ID must read GV100, and the GPU's own copy of its
+  PCI config must name a V100 at that exact address. Re-adding a card checks
+  all of this again.
+* Reads are limited to the chip ID, the 16 memory-partition PLL registers and
+  the 8 DRAM cycle counters. Each read checks the chip ID first, so a card
+  that was disabled or powered down is refused, not read blindly.
+* Writes: only the memory-clock register, only NDIV 60–82, only at stock
+  dividers.
+* Only an elevated Administrator can open the helper, one handle at a time.
+  That handle is also the tool's lock, so no shared lock file exists that a
+  user could hold to block a restore.
+* The install folder is limited to Administrators and SYSTEM, because the boot
+  task runs from it as SYSTEM.
+* The watchdog covers every V100 and gives each `nvidia-smi` call 20 s. A hang
+  counts as a failure and triggers a restore. Restores are retried, and a
+  failed one is recorded.
+
+What is not covered: the helper trusts Windows' Configuration Manager for the
+PCI location it reports, because it cannot read PCI config space itself.
+
 ## Building
 
 `build.ps1` builds both files into `out\` using MSVC, the WDK copy under
