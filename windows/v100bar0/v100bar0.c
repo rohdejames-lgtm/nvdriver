@@ -116,7 +116,7 @@ static BOOLEAN OverlapsRam(ULONGLONG pa, ULONGLONG len)
     return overlap;
 }
 
-static NTSTATUS AddCard(const V100BAR0_ADD_REQUEST *req, ULONG *index)
+static NTSTATUS AddCard(const V100BAR0_ADD_REQUEST *req, unsigned int *index)
 {
     ULONGLONG pa = ((ULONGLONG)req->bar0_high << 32) | req->bar0_low;
     PHYSICAL_ADDRESS phys;
