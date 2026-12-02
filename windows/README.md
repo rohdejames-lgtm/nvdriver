@@ -41,8 +41,18 @@ double-click it **after each reboot**. It asks for Administrator rights
    sets a trip flag. The next run then shows what happened and asks before
    overclocking again.
 
-Close the window when it says "Done". Double-click it again at any time to see
-the real memory clock, and to **R**estore stock clocks or **U**ninstall.
+A dark window with a render of the card shows each step live, with the tool's
+output underneath. At the end a **final check** reads the clock back from the
+card and its DRAM counters, re-reads ECC and confirms the watchdog is running:
+
+* **PASS**: "Safe to close this window."
+* **FAIL**: stock clocks are put back, and **Copy debug log** puts the full log
+  (every command, its output and exit code) on the clipboard to paste into a
+  message. It is also saved as `C:\ProgramData\V100Unlock\debug-<time>.txt`.
+  If RunV100 itself crashes, `crash-<time>.txt` is written there too.
+
+Double-click it again at any time to see the verified clock, and to use
+**Restore stock** or **Uninstall**.
 
 Settings are in `RunV100.cfg`, created next to the exe on first run:
 
@@ -58,7 +68,8 @@ Notes:
 * Signing out of Windows stops the watchdog, while the raised clock stays
   until the next reboot. Run RunV100 again after signing back in.
 * `nvidia-smi` keeps reporting 877 MHz. RunV100's status shows the real clock.
-* Watchdog log: `C:\ProgramData\V100Unlock\runv100.log`.
+* Watchdog log: `C:\ProgramData\V100Unlock\runv100.log`; the last run's log:
+  `last-run.txt` in the same folder.
 
 ## Find your card's clock (recommended)
 
