@@ -75,6 +75,7 @@ fn every_tesla_v100_is_known_and_other_gv100_boards_are_not() {
     );
 }
 
+#[cfg(unix)]
 fn fake_device(root: &Path, bdf: &str, vendor: &str, device: &str) {
     let dir = root.join(bdf);
     fs::create_dir_all(&dir).unwrap();
