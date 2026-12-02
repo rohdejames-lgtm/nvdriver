@@ -44,16 +44,22 @@ One file. Copy `RunV100.exe` anywhere (for example your desktop) and
 double-click it **after each reboot**. It asks for Administrator rights
 (UAC), then:
 
-1. **First time only:** if Windows test signing is off, it explains why it is
+1. Checks for other GPU tuning or stress programs (MSI Afterburner and
+   RivaTuner, EVGA Precision, ASUS GPU Tweak, Gigabyte AORUS Engine, NVIDIA
+   Inspector, FurMark, OCCT, Kombustor, 3DMark and others). They can change
+   clocks, fans or power limits behind RunV100's back, so it asks you to
+   close them: **Try Again** after closing, **Continue** to run anyway, or
+   **Cancel** to stop without changing anything.
+2. **First time only:** if Windows test signing is off, it explains why it is
    needed and offers to turn it on. Reboot, then double-click it again.
    A "Test Mode" watermark appears on the desktop.
-2. Installs and starts its built-in helper driver `v100bar0.sys`.
-3. Reads the V100's ECC counters. If this boot already has uncorrected errors
+3. Installs and starts its built-in helper driver `v100bar0.sys`.
+4. Reads the V100's ECC counters. If this boot already has uncorrected errors
    or a pending page retirement, it stops and leaves stock clocks.
-4. Raises the memory clock, waits for all 16 memory-partition PLLs to lock,
+5. Raises the memory clock, waits for all 16 memory-partition PLLs to lock,
    and measures the real clock from the DRAM cycle counters. If anything is
    off, it puts the old clock back.
-5. Starts a hidden **ECC watchdog**. Every 30 s it reads the ECC counters. On
+6. Starts a hidden **ECC watchdog**. Every 30 s it reads the ECC counters. On
    the first new error, or if `nvidia-smi` hangs, it restores stock clocks and
    sets a trip flag. The next run then shows what happened and asks before
    overclocking again.

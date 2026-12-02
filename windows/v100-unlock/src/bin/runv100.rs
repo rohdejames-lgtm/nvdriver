@@ -1,6 +1,8 @@
 //! `RunV100.exe`: one double-click after each reboot.
 //!
-//! A window shows each step as it happens:
+//! A window shows each step as it happens. First it looks for other GPU
+//! tuning or stress programs (MSI Afterburner, Precision X1, GPU Tweak,
+//! FurMark, ...) and asks to close them: they can fight its settings.
 //!   1. Administrator rights (the manifest asks Windows for them)
 //!   2. Windows test signing (offers to turn it on; a reboot is then needed)
 //!   3. Installs and starts the embedded `v100bar0.sys` helper
@@ -115,6 +117,13 @@ mod win {
             Some("--cli") => return v100_unlock::app::main(&args[1..]),
             Some("--preview") => return preview(&args[1..]),
             Some("--bench") => return bench_cli(&args[1..]),
+            Some("--conflicts") => {
+                let found = conflicting_programs();
+                let text = if found.is_empty() { "none\r\n".to_string() } else { format!("{}\r\n", found.join("\r\n")) };
+                let path = args.get(1).cloned().unwrap_or_else(|| "conflicts.txt".into());
+                let _ = std::fs::write(path, text);
+                return found.len() as i32;
+            }
             _ => {}
         }
         if unsafe { IsUserAnAdmin() } == 0 {
@@ -342,7 +351,94 @@ mod win {
 
     type Failure = (usize, String, bool);
 
+    /// Programs that set GPU clocks, fan curves or power limits themselves,
+    /// and stress tests that would skew the benchmark: (exe name, shown name).
+    const CONFLICTS: &[(&str, &str)] = &[
+        ("msiafterburner.exe", "MSI Afterburner"),
+        ("rtss.exe", "RivaTuner Statistics Server (comes with Afterburner)"),
+        ("precisionx1.exe", "EVGA Precision X1"),
+        ("precisionx_x64.exe", "EVGA PrecisionX"),
+        ("evgaprecisionx.exe", "EVGA PrecisionX"),
+        ("gputweakiii.exe", "ASUS GPU Tweak III"),
+        ("gputweakii.exe", "ASUS GPU Tweak II"),
+        ("aorusengine.exe", "Gigabyte AORUS Engine"),
+        ("gigabyteengine.exe", "Gigabyte Control Center"),
+        ("gcc.exe", "Gigabyte Control Center"),
+        ("thundermaster.exe", "Thunder Master"),
+        ("firestorm.exe", "ZOTAC FireStorm"),
+        ("trixx.exe", "Sapphire TriXX"),
+        ("nvidiainspector.exe", "NVIDIA Inspector"),
+        ("nvidiaprofileinspector.exe", "NVIDIA Profile Inspector"),
+        ("lact.exe", "LACT"),
+        ("furmark.exe", "FurMark"),
+        ("furmark_gui.exe", "FurMark"),
+        ("occt.exe", "OCCT"),
+        ("kombustor.exe", "MSI Kombustor"),
+        ("msi-kombustor-x64.exe", "MSI Kombustor"),
+        ("3dmark.exe", "3DMark"),
+    ];
+
+    /// Running programs from [`CONFLICTS`], each named once.
+    fn conflicting_programs() -> Vec<&'static str> {
+        let Some((0, out)) = run_timed("tasklist.exe", &["/fo", "csv", "/nh"], Duration::from_secs(20)) else {
+            return Vec::new();
+        };
+        let running: Vec<String> = out
+            .lines()
+            .filter_map(|l| l.split(',').next())
+            .map(|n| n.trim().trim_matches('"').to_ascii_lowercase())
+            .collect();
+        let mut found = Vec::new();
+        for (exe, name) in CONFLICTS {
+            if running.iter().any(|r| r == exe) && !found.contains(name) {
+                found.push(*name);
+            }
+        }
+        found
+    }
+
+    /// Warns about other GPU tuning programs until they are closed, or the
+    /// user chooses to continue anyway. False: the user cancelled.
+    fn check_conflicts() -> bool {
+        loop {
+            let found = conflicting_programs();
+            if found.is_empty() {
+                return true;
+            }
+            say(&format!("Other GPU tuning or stress programs are running: {}", found.join(", ")));
+            let msg = format!(
+                "These programs are running:\n\n  - {}\n\nThey can change GPU clocks, fans or power limits on their own, \
+                 fight RunV100's settings, or skew the benchmark.\n\nPlease close them (also from the system tray, next to the clock), \
+                 then press Try Again.\n\nContinue: run anyway (not recommended)\nCancel: stop, nothing is changed",
+                found.join("\n  - ")
+            );
+            let (text, title) = (wide(&msg), wide("RunV100: close other GPU tools"));
+            let answer = unsafe { MessageBoxW(hwnd(), text.as_ptr(), title.as_ptr(), MB_CANCELTRYCONTINUE | MB_ICONWARNING) };
+            match answer {
+                IDTRYAGAIN => dbg("conflicts: try again"),
+                IDCONTINUE => {
+                    say("Continuing with them running, as chosen.");
+                    return true;
+                }
+                _ => {
+                    dbg("conflicts: cancel");
+                    return false;
+                }
+            }
+        }
+    }
+
     fn setup(cfg: &Config) -> Result<String, Failure> {
+        // -- other GPU tools
+        if !check_conflicts() {
+            for i in S_SIGN..STEP_COUNT {
+                step(i, St::Skip, "");
+            }
+            lab_off("Nothing was run.");
+            banner(BannerKind::Info, "Stopped", "Close the other GPU tools, then run RunV100 again. Nothing was changed.");
+            return Err((usize::MAX, String::new(), false));
+        }
+
         // -- test signing
         step(S_SIGN, St::Busy, "");
         let options = reg(&["query", "HKLM\\SYSTEM\\CurrentControlSet\\Control", "/v", "SystemStartOptions"]);
