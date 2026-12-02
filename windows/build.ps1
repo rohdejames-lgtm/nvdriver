@@ -14,6 +14,7 @@ param(
     [string]$Out = (Join-Path $PSScriptRoot 'out'),
     [string]$WdkRoot = 'X:\NVDriver-Win\Team1\toolchains\wdk-release-10.0.26100.6584\projection',
     [string]$WdkVersion = '10.0.26100.0',
+    [string]$SdkInclude = 'C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0',
     [string]$RustRoot = 'X:\NVDriver-Win\toolchains\rust',
     [switch]$SkipRust,
     [switch]$SkipSign
@@ -45,7 +46,7 @@ $link = Join-Path $msvcBin 'link.exe'
 # ---- WDK --------------------------------------------------------------------
 $inc = Join-Path $WdkRoot "Include\$WdkVersion"
 $klib = Join-Path $WdkRoot "Lib\$WdkVersion\km\x64"
-foreach ($p in "$inc\km\ntifs.h", "$inc\km\crt", "$inc\shared", "$klib\ntoskrnl.lib", "$klib\BufferOverflowFastFailK.lib") {
+foreach ($p in "$inc\km\ntifs.h", "$inc\km\crt", "$inc\shared", "$SdkInclude\shared\specstrings.h", "$klib\ntoskrnl.lib", "$klib\BufferOverflowFastFailK.lib") {
     if (-not (Test-Path $p)) { throw "WDK file missing: $p" }
 }
 $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
@@ -58,7 +59,7 @@ $sys = Join-Path $Out 'v100bar0.sys'
 Write-Host "Compiling v100bar0.sys with $($msvc.Name)"
 Run $cl @('/nologo', '/c', '/kernel', '/W4', '/WX', '/O2', '/GS', '/Gy', '/Zi', '/Zc:wchar_t',
     '/D_AMD64_', '/DAMD64', '/D_WIN64', '/DPOOL_NX_OPTIN=1',
-    "/I$inc\km\crt", "/I$inc\km", "/I$inc\shared", "/I$src",
+    "/I$inc\km\crt", "/I$inc\km", "/I$inc\shared", "/I$SdkInclude\shared", "/I$src",
     "/Fo$obj", "/Fd$(Join-Path $Out 'v100bar0_c.pdb')", (Join-Path $src 'v100bar0.c'))
 Run $link @('/nologo', '/DRIVER', '/SUBSYSTEM:NATIVE,10.00', '/ENTRY:GsDriverEntry', '/NODEFAULTLIB',
     '/RELEASE', '/DEBUG', '/OPT:REF', '/OPT:ICF', '/MACHINE:X64', '/NXCOMPAT', '/DYNAMICBASE',
