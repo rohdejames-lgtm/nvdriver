@@ -948,7 +948,7 @@ fn draw_lab_button(item: &DRAWITEMSTRUCT, g: &Gdi) -> bool {
                 // countdown drains from the right
                 let w = (r.right - r.left) * (COUNTDOWN_S - n) / COUNTDOWN_S;
                 let shade = RECT { left: r.right - w.max(0), top: r.top + s(1), right: r.right - s(1), bottom: r.bottom - s(1) };
-                if w > s(10) {
+                if w > s(10) && std::env::var_os("RUNV100_NOSHADE").is_none() {
                     rounded(hdc, shade, s(10), rgb((176, 146, 90)), rgb((176, 146, 90)));
                 }
             }
@@ -962,6 +962,7 @@ fn draw_lab_button(item: &DRAWITEMSTRUCT, g: &Gdi) -> bool {
                 (drawn, GetTextColor(hdc), GetBkMode(hdc), GetTextAlign(hdc))
             };
             if std::env::var_os("RUNV100_DRAWDBG").is_some() {
+                fill(hdc, RECT { left: 10, top: 10, right: 30, bottom: 26 }, rgb((255, 0, 0)));
                 let line = format!("start: label={label:?} rect=({},{},{},{}) action={} state={} drawn={drawn} color={color:06x} mode={mode} align={align} rop={}\n",
                     r.left, r.top, r.right, r.bottom, item.itemAction, item.itemState, unsafe { GetROP2(hdc) });
                 let _ = std::fs::OpenOptions::new().create(true).append(true).open(data_dir().join("drawdbg.txt"))
