@@ -944,29 +944,12 @@ fn draw_lab_button(item: &DRAWITEMSTRUCT, g: &Gdi) -> bool {
             };
             fill(hdc, r, rgb(PANEL));
             rounded(hdc, r, s(10), rgb(if down { (170, 140, 86) } else { GOLD }), rgb(GOLD));
+            text(hdc, &label, r, g.bold, rgb((20, 18, 14)), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             if n > 0 {
-                // countdown drains from the right
-                let w = (r.right - r.left) * (COUNTDOWN_S - n) / COUNTDOWN_S;
-                let shade = RECT { left: r.right - w.max(0), top: r.top + s(1), right: r.right - s(1), bottom: r.bottom - s(1) };
-                if w > s(10) && std::env::var_os("RUNV100_NOSHADE").is_none() {
-                    rounded(hdc, shade, s(10), rgb((176, 146, 90)), rgb((176, 146, 90)));
-                }
-            }
-            let mut w: Vec<u16> = label.encode_utf16().collect();
-            let mut tr = r;
-            let (drawn, color, mode, align) = unsafe {
-                SetBkMode(hdc, TRANSPARENT as i32);
-                SelectObject(hdc, g.bold as HGDIOBJ);
-                SetTextColor(hdc, rgb((20, 18, 14)));
-                let drawn = DrawTextW(hdc, w.as_mut_ptr(), w.len() as i32, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                (drawn, GetTextColor(hdc), GetBkMode(hdc), GetTextAlign(hdc))
-            };
-            if std::env::var_os("RUNV100_DRAWDBG").is_some() {
-                fill(hdc, RECT { left: 10, top: 10, right: 30, bottom: 26 }, rgb((255, 0, 0)));
-                let line = format!("start: label={label:?} rect=({},{},{},{}) action={} state={} drawn={drawn} color={color:06x} mode={mode} align={align} rop={}\n",
-                    r.left, r.top, r.right, r.bottom, item.itemAction, item.itemState, unsafe { GetROP2(hdc) });
-                let _ = std::fs::OpenOptions::new().create(true).append(true).open(data_dir().join("drawdbg.txt"))
-                    .and_then(|mut f| f.write_all(line.as_bytes()));
+                // the countdown: a dark line along the bottom that shrinks
+                let w = (r.right - r.left - s(24)) * n / COUNTDOWN_S;
+                let y = r.bottom - s(6);
+                fill(hdc, RECT { left: r.left + s(12), top: y, right: r.left + s(12) + w, bottom: y + s(2) }, rgb((120, 98, 58)));
             }
             true
         }
