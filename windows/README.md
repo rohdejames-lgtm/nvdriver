@@ -126,6 +126,10 @@ driver.
     because each new token reads every weight once.
   * *Balanced*: 50/50.
   * *Training and image generation*: 75% tensor throughput.
+  * *Efficiency*: the most LLM work per watt. It scores the LLM speed
+    divided by the power the card drew, with speed under 90% of stock
+    penalised, and walks the power limit down. It runs cooler, which helps
+    a passive card whose HBM2 is near its limit.
 
   It never starts high. It heat-soaks the card at stock until the
   temperatures level off, then walks up one knob at a time:
@@ -147,9 +151,9 @@ driver.
   Each trial (25 s, 2 minutes in Thorough mode) runs an AI-shaped load in
   rounds. It writes a fresh pattern over 80% of the card's memory, reads it
   all back while checking every word on the GPU (that read is the bandwidth
-  number), then runs tensor-core math whose results are all checked. A trial
+  number), then runs tensor-core math and checks a sample of its exact results. A trial
   fails on any of:
-  * a wrong word or tensor result,
+  * a wrong memory word or a wrong value in the tensor sample,
   * a new ECC error,
   * an HBM2 PLL that backed off or a memory partition that lost its lock
     when re-read after the load,
@@ -163,11 +167,27 @@ driver.
   again after changing fans or cooling. The design, and how it compares with
   other tuning tools, is in [OPTIMIZER.md](OPTIMIZER.md).
 
-`RunV100.exe --bench result.txt` runs only the stock benchmark and writes the
-numbers to a file. `RunV100.exe --load result.txt [seconds]` runs the
-optimizer's load at the current settings until the temperatures level off
-(or the time runs out) and writes the memory-test result, bandwidth and the
-temperature trace. Neither changes any setting.
+`RunV100.exe --bench result.txt` runs only the benchmark, at the current
+settings, and writes the numbers to a file. `RunV100.exe --load result.txt
+[seconds]` runs the optimizer's load (balanced mix) at the current settings
+until the temperatures level off, a limit is crossed, or the time runs out,
+and writes the memory-test result, bandwidth and the temperature trace. It
+checks for levelling off only after 60 s, so give it more than the default
+60 s (300 is a good test). Neither changes any setting.
+
+`RunV100.exe --efficiency result.txt [thorough]` runs the efficiency search
+without the helper driver, so it works with test signing off and needs no
+reboot: the memory stays at stock and only the power limit and core clock
+are tuned. Afterwards power and clocks go back to stock (default) and
+nothing is saved; the file says what it would keep (`result=stock` when
+nothing beat stock). It takes 10 to 20 minutes and cannot be stopped
+cleanly: if it is killed, the power limit stays lowered until the next
+reboot or until RunV100 is run again.
+
+RunV100 is a window program that asks for Administrator rights, so these
+commands return to the prompt at once and keep running in the background.
+To wait for one, use
+`Start-Process RunV100.exe -ArgumentList '--load','load.txt','300' -Verb RunAs -Wait`.
 
 Notes:
 
@@ -201,7 +221,10 @@ If it trips at a step, use the step below it.
 
 `install.ps1 -EnableAtStartup -Ndiv 78` (after `build.ps1`) installs the
 helper under `C:\Program Files\V100Unlock` and registers a SYSTEM scheduled task that
-does the same as RunV100 one minute after every boot (`v100-startup.ps1`,
+raises the HBM2 clock to the given NDIV (and, with `-CoreMHz`, sets the core
+application clock) one minute after every boot, with the same ECC watchdog. It
+does not read RunV100.cfg and does not set a power limit, so an optimizer or
+efficiency result that lowers power is applied only by RunV100 itself (`v100-startup.ps1`,
 logs in `bin\logs`, trip file `ECC_TRIPPED.txt`). `uninstall.ps1` removes it.
 Use either this or RunV100, not both.
 

@@ -455,8 +455,10 @@ pub fn optimize(
 
     // 3. power
     if limits.profile.per_watt() {
-        // down from the power the best setting drew, while each step does
-        // more work per watt (a limit above the draw changes nothing)
+        // down from the power the best setting drew while the steps do at
+        // least as much work per watt (a limit above the draw changes
+        // nothing, and the first step under it may still barely bind, so a
+        // step within the noise does not end the walk; a worse one does)
         let drawn = (best.avg_power_w.max(0.0) as u32 / POWER_STEP_W + 1) * POWER_STEP_W;
         let mut power = best.setting.power_w.min(drawn);
         for _ in 0..EFFICIENT_POWER_STEPS {
@@ -470,7 +472,7 @@ pub fn optimize(
                     eligible.push(t);
                     if better(&t, &best) {
                         best = t;
-                    } else {
+                    } else if sc(&t) < sc(&best) - NOISE {
                         break; // past the most efficient limit
                     }
                 }
@@ -536,7 +538,23 @@ pub fn optimize(
             _ => candidate = step_down(candidate, limits),
         }
     }
-    done(start, trials, false)
+    if start.setting == base.setting {
+        return done(start, trials, false); // stock, which passed
+    }
+    // A cooled start only passed a short trial: it is kept only if it
+    // passes a soak too (unless that soak already ran and failed).
+    // (Later trials at the start setting can only be its soaks.)
+    let last = trials.iter().rev().find(|t| t.setting == start.setting).copied();
+    let t = match last {
+        Some(t) if t.verdict != Verdict::Pass => t,
+        _ => run(rig, start.setting, Phase::Soak, &mut trials, Some(&reference)),
+    };
+    match t.verdict {
+        Verdict::Pass => done(t, trials, false),
+        Verdict::Stopped => done(start, trials, true),
+        // nothing held up for a soak: like a card too hot at every power
+        _ => Err(base),
+    }
 }
 
 /// Among `passed`, the fastest by `score`, except that any within
@@ -910,6 +928,63 @@ mod tests {
         rig.draws = true;
         let out = optimize(&mut rig, &Limits { profile: Profile::Llm, ..limits() }, &mut |_, _, _| {}).unwrap();
         assert_eq!(out.best.setting.power_w, 250);
+    }
+
+    /// Draws 150.2 W under any higher limit, so a 150 W limit barely binds;
+    /// below that, speed falls with the square root of the power.
+    struct Plateau(Vec<Setting>);
+
+    impl Rig for Plateau {
+        fn trial(&mut self, s: Setting, _: Phase) -> Trial {
+            self.0.push(s);
+            let w = (s.power_w as f64).min(150.2);
+            Trial {
+                setting: s,
+                verdict: if s.ndiv > 65 { Verdict::Errors } else { Verdict::Pass },
+                bandwidth_gbs: 800.0 * (w / 150.2).powf(0.3),
+                tensor_tflops: 90.0 * (w / 150.2).sqrt(),
+                max_temp_c: 60,
+                max_mem_temp_c: 0,
+                settle_temp_c: 60,
+                settle_mem_temp_c: 0,
+                avg_power_w: w,
+                avg_core_mhz: 1230.0,
+            }
+        }
+    }
+
+    #[test]
+    fn a_first_power_step_within_the_noise_does_not_end_the_efficiency_walk() {
+        let mut rig = Plateau(Vec::new());
+        let lim = Limits { profile: Profile::Efficient, cores: vec![1230], ..limits() };
+        let out = optimize(&mut rig, &lim, &mut |_, _, _| {}).unwrap();
+        let tried: Vec<u32> = rig.0.iter().map(|s| s.power_w).collect();
+        assert!(tried.contains(&150) && tried.contains(&125), "kept going past 150 W: {tried:?}");
+        assert!(out.best.setting.power_w < 150, "a real cut was kept: {:?}", out.best.setting);
+    }
+
+    #[test]
+    fn a_cooled_start_must_pass_a_soak_to_be_kept() {
+        let mut rig = Fake::new();
+        rig.max_temp = 58; // stock (60 °C) too hot; 225 W and under fit
+        rig.errors_above_ndiv = 65;
+        rig.errors_above_core = 1230;
+        rig.soak_fails = 100;
+        let out = optimize(&mut rig, &limits(), &mut |_, _, _| {});
+        let err = out.expect_err("no soak passed, so nothing is kept");
+        assert_eq!(err.setting, limits().stock());
+        let soaks: Vec<Setting> = rig.log.iter().filter(|(_, p)| *p == Phase::Soak).map(|(s, _)| *s).collect();
+        assert!(!soaks.is_empty());
+
+        // and with a soak that passes, the cooled start is kept after its soak
+        let mut rig = Fake::new();
+        rig.max_temp = 58;
+        rig.errors_above_ndiv = 65;
+        rig.errors_above_core = 1230;
+        let out = optimize(&mut rig, &limits(), &mut |_, _, _| {}).unwrap();
+        assert_eq!(out.best.verdict, Verdict::Pass);
+        assert!(out.best.setting.power_w < 250);
+        assert_eq!(rig.log.last().unwrap().1, Phase::Soak);
     }
 
     #[test]

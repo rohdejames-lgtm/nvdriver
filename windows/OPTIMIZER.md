@@ -20,7 +20,7 @@ on any of this.
 3. **Memory.** The HBM clock goes up the ladder (65 → 69 → 72 → 75 → 78 → 80 → 82). At the first failure, the gap above the last good step is walked one NDIV (13.5 MHz) at a time to find the exact edge.
    - If the failure was an error (ECC, a wrong word, a PLL that would not hold), the result keeps one NDIV below the highest clock that passed.
    - The starting point is each card's own stock: FHHL 60, most V100s 65, V100S 82. A V100S therefore skips this phase.
-4. **Core.** The application clock goes up NVIDIA's supported list (default to max, about 6 steps). Heat or errors end the walk.
+4. **Core.** The application clock goes up NVIDIA's supported list (up to 6 clocks from the default to the max, so at most 5 steps up). Heat or errors end the walk.
 5. **Power.** If heat stopped the core walk, lower power limits are tried at the next clock, which often nets more speed. If not, and the card allows more than its default, higher limits are tried and kept only if they help.
 6. **Pick.** The fastest setting wins. But among settings within 1 point (about 1%) of it, the one with the least power wins, then the lowest memory clock, then the lowest core clock: the same speed for less heat and less stress.
 7. **Soak.** The pick runs 2 minutes (20 in Thorough mode). If it fails, the core and then the memory step down until a soak passes. A failed soak never raises power.
@@ -47,9 +47,9 @@ For a card that serves an LLM all day, or one held back by heat, energy per toke
 which is tokens per joule relative to stock. It uses the LLM speed blend and the LLM load mix. Two rules keep it honest:
 
 - **Speed floor.** Below 90% of stock speed the score is scaled down by the shortfall (80% speed counts as 80/90 of its work per watt), so it does not win by simply running slowly.
-- **Measured power, not the limit.** It divides by the power the card actually drew. On the memory-heavy LLM load a V100 PCIe draws about 150 W of its 250 W limit, so the power walk starts one step under the draw, not under the limit.
+- **Measured power, not the limit.** It divides by the power the card actually drew, averaged over the last 30 s of each run (a heat soak starts cold, and a cold card draws less). On the balanced stress load a V100 PCIe drew about 150 W of its 250 W limit, so the power walk starts at the multiple of 25 W at or just under the draw, not under the limit. That first step may barely bind, so a step within the noise does not end the walk; a step that does less work per watt does.
 
-The search changes in two places. The core walk stops at the first higher clock that costs more watts than it returns. The power phase walks the limit down 25 W at a time, as far as 100 W, while each step does more work per watt. The memory walk is unchanged: more HBM bandwidth for a few watts usually pays. The pick and the soak work as for the other profiles.
+The search changes in two places. The core walk stops at the first higher clock that costs more watts than it returns. The power phase walks the limit down 25 W at a time, as far as the card's minimum (100 W on a V100 PCIe) and at most 8 steps, while the steps do at least as much work per watt. The memory walk is unchanged: more HBM bandwidth for a few watts usually pays. The pick and the soak work as for the other profiles.
 
 This profile also runs cooler, which matters on a passively cooled card whose HBM2 is near its limit at stock.
 
@@ -67,13 +67,13 @@ Each trial runs the same AI-shaped load on every V100 at once, in rounds:
 
 1. **Memory write.** A fresh pattern goes over **80% of the free GPU memory**: every stack, bank and partition, not one small buffer. Each round uses a new pattern, and every other round inverts it, so every bit is written both ways.
 2. **Memory read and check.** All of it is read back and every word is checked on the GPU. This read pass is also the bandwidth number, because LLM decode is exactly this: a read stream over the weights.
-3. **Tensor work.** FP16 WMMA matrix work, where every result has an exact expected value, is checked.
+3. **Tensor work.** FP16 WMMA matrix work whose results have exact expected values. A sample is checked after each block (the first output tile of three warps, each the sum of that warp's work), not every individual result.
 
 A trial fails on any of:
 
-- **Wrong data:** one wrong memory word, or one wrong tensor result. This can fail a trial even when ECC stays quiet.
-- **ECC:** any new corrected or uncorrected ECC error, or a page retirement pending.
-- **PLL back-off:** an HBM PLL not at the set clock, or a memory partition that lost its PLL lock, when re-read after the load. Another HBM overclocking project reported clocks backing off under load on some SXM2 cards. This check catches that instead of scoring a silently slower card.
+- **Wrong data:** one wrong memory word, or a wrong value in the checked tensor sample. This can fail a trial even when ECC stays quiet.
+- **ECC:** any new corrected ECC error, any uncorrected error since boot, or a page retirement pending. If the driver does not report ECC (ECC off), this check is skipped.
+- **PLL back-off:** an HBM PLL not at the set clock, or a memory partition that lost its PLL lock, when re-read after the load. A raised clock whose PLLs cannot be re-read fails too. Another HBM overclocking project reported clocks backing off under load on some SXM2 cards. This check catches that instead of scoring a silently slower card.
 - **Protective throttling:** NVIDIA's throttle reasons report thermal slowdown, hardware slowdown or a power brake. Being held at the power limit is normal and allowed.
 - **Heat:** the GPU or HBM temperature is over its limit, either now or **where it is heading** (see below).
 
@@ -88,14 +88,17 @@ ways:
 1. **Heat soak first.** The stock baseline keeps running until the
    temperatures level off: over the last 30 s, the GPU rose less than 1 °C
    and the HBM less than 1.5 °C. It stops there or after 5 minutes (10 in
-   Thorough mode). Every later trial starts warm, like long use does, and
-   there is no cool-down between trials unless one ran too hot.
+   Thorough mode). Later trials start warm, like long use does, and there
+   is no cool-down between trials unless one ran too hot. A trial right
+   after a cool-down starts cooler than long use would leave it; its short
+   run can pass a setting that would not hold, which is what the soak is
+   for (a setting is kept only after a soak passes).
 2. **Extrapolate only when the curve is clear.** Each trial's trace is fitted
    to the first-order heating curve `T(t) = T∞ − (T∞ − T₀)·e^(−t/τ)`
    (three windows over the later two-thirds; the ratio of successive rises
    is `e^(−Δ/τ)`). The predicted end temperature T∞ is judged against the
-   limit only when the curve is visibly bending: a ratio of 0.85 or less,
-   and at most 25 °C of predicted rise. A rise that is still a straight line
+   limit only when the curve is visibly bending: a ratio of 0.85 or less.
+   The predicted rise is capped at 25 °C. A rise that is still a straight line
    is not extrapolated, because that would be a guess.
 3. **The soak proves it.** The pick runs 2 minutes (20 in Thorough mode) with
    the limits enforced on the live readings.
@@ -121,7 +124,7 @@ Nothing we found searches HBM clock, core clock and power limit together on a V1
 
 | Tool | Tunes | Search | Stability check | AI-aware | V100 |
 |---|---|---|---|---|---|
-| **RunV100** | HBM clock, core application clock, power limit | Stock-up walk, exact memory edge with headroom, predicted temperatures, cheapest-of-fastest pick, soak | Every memory word over 80% of the memory, exact tensor results, ECC, PLL back-off, throttle reasons | Yes: LLM / balanced / training scores, and work per watt | Yes, Windows, NVIDIA's own 582 driver |
+| **RunV100** | HBM clock, core application clock, power limit | Stock-up walk, exact memory edge with headroom, predicted temperatures, cheapest-of-fastest pick, soak | Every memory word over 80% of the memory, sampled exact tensor results, ECC, PLL back-off, throttle reasons | Yes: LLM / balanced / training scores, and work per watt | Yes, Windows, NVIDIA's own 582 driver |
 | NVIDIA OC Scanner (Afterburner, GPU Tweak, Precision X1) | Core V/F curve offset | Driver scanner | NVIDIA's test load | No | GeForce only; Tesla/TCC not supported as far as we can find; no memory |
 | nvidia-smi / NVML | Application clocks, locked clocks, power | None (manual) | None | No | Memory clock locked |
 | NVIDIA DCGM | Nothing (diagnostics; power profiles are Blackwell+) | None | Strongest diagnostics: stress, memtest, XID, ECC, performance consistency | Partly | Linux only |
@@ -147,7 +150,7 @@ Nothing we found searches HBM clock, core clock and power limit together on a V1
 - **Verified on a V100-PCIE-32GB (Windows, 582 driver):** the stock benchmark: 812 GB/s copies, 105.8 TFLOPS FP16 tensor, 14.0 TFLOPS FP32.
 - **First hardware run of the optimizer's load, at stock (60 s, `RunV100 --load`):**
   - Memory test: 26.9 GB written and checked 549 times with no wrong word.
-  - Read bandwidth 869 GB/s (copies: 812 GB/s); tensor 105.8 TFLOPS with every result checked.
+  - Read bandwidth 869 GB/s (copies: 812 GB/s); tensor 105.8 TFLOPS with the tensor sample checked.
   - HBM temperature reported; no protective throttling; average 148 W.
   - Temperatures were still rising, which led to the heat-soak design above.
 - **Second run, with the heat soak (`--load`, up to 300 s, default limits):**

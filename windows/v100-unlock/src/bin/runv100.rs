@@ -588,7 +588,7 @@ mod win {
             Some(g) if opts.optimize && !stop_requested() => {
                 step(S_OPT, St::Busy, &format!("max {} / {} °C", opts.max_temp, opts.max_mem_temp));
                 match run_optimizer(g, &opts, true) {
-                    Ok(Some((best, stock, score))) => {
+                    Ok(Some((best, stock, score, _))) => {
                         let s = best.setting;
                         cfg.ndiv = s.ndiv as u32;
                         cfg.core_mhz = if s.core_mhz == stock.core_mhz { 0 } else { s.core_mhz };
@@ -600,7 +600,7 @@ mod win {
                             Ok(path) => say(&format!("Saved to {path} (the old file is RunV100.cfg.bak)")),
                             Err(e) => say(&format!("Could not save RunV100.cfg ({e}); using the result for this run only")),
                         }
-                        step(S_OPT, St::Ok, &format!("AI score {score:.0}"));
+                        step(S_OPT, St::Ok, &if opts.profile.per_watt() { format!("work per watt {score:.0}%") } else { format!("AI score {score:.0}") });
                         update(|u| {
                             u.steps[S_CLOCK].0 = clock_label(cfg.ndiv);
                             u.subtitle = format!("Optimized: {}", setting_text(&s));
@@ -713,6 +713,7 @@ mod win {
                 l.phase = None;
                 l.clock = None;
                 l.title = match l.score {
+                    Some(v) if l.score_label.starts_with("best work per watt") => format!("Done: work per watt {v:.0}% of stock"),
                     Some(v) => format!("Done: AI score {v:.0}"),
                     None => "Done".into(),
                 };
@@ -1173,6 +1174,7 @@ mod win {
                 if let Some(why) = why {
                     wlog(&format!("watchdog: {why}"));
                     let code = restore_with_retries(&mut |line| wlog(line));
+                    reset_board_knobs(); // core clock and power limit back to default too
                     let result = if code == 0 { "restore succeeded" } else { "RESTORE FAILED: reboot to return stock clocks" };
                     set_tripped(&format!("{}: {why}. NDIV {ndiv} disabled ({result}).", timestamp()));
                     return 3;

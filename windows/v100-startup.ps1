@@ -160,6 +160,12 @@ while ($true) {
         if ($why) {
             Log $why
             $ok = Restore-Stock
+            if ($CoreMHz -gt 0) {
+                foreach ($rid in $ids) {
+                    $r = Invoke-Timed 'nvidia-smi' @("--id=$rid", '-rac')
+                    Log "nvidia-smi --id=$rid -rac -> exit $($r.Code) $($r.Output)"
+                }
+            }
             Set-Content -Path $trip -Value ("{0}: {1}. Memory overclock at NDIV {2} disabled (restore {3}). Try a lower NDIV, then delete this file." -f `
                 (Get-Date), $why, $Ndiv, $(if ($ok) { 'succeeded' } else { 'FAILED: reboot to return stock clocks' }))
             exit 3

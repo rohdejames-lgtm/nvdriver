@@ -275,6 +275,8 @@ struct Watch {
     protect: u64,
     /// Samples held at the power limit.
     power_capped: u32,
+    /// (seconds, board power W) every sample, for [`Watch::late_power`].
+    power_trace: Vec<(f64, f64)>,
 }
 
 /// The temperatures have levelled off: over the last 30 s (after at
@@ -305,6 +307,15 @@ fn settled(trace: &[TraceSample]) -> bool {
 }
 
 impl Watch {
+    /// Average board power over the last 30 s of the run (all of it if
+    /// shorter): a heat soak starts cold, and a cold card draws less, so the
+    /// whole-run average would understate stock's watts.
+    fn late_power(&self) -> f64 {
+        let Some(&(end, _)) = self.power_trace.last() else { return 0.0 };
+        let late: Vec<f64> = self.power_trace.iter().filter(|(t, _)| *t >= end - 30.0).map(|(_, p)| *p).collect();
+        late.iter().sum::<f64>() / late.len().max(1) as f64
+    }
+
     /// Where the GPU and HBM temperatures were heading, °C.
     fn settle(&self) -> (Option<f64>, Option<f64>) {
         let gpu: Vec<(f64, f64)> = self.trace.iter().map(|(t, g, _)| (*t, *g)).collect();
@@ -359,6 +370,7 @@ fn monitored<T: Send>(
                 watch.max_temp_c = watch.max_temp_c.max(temp);
                 watch.max_mem_temp_c = watch.max_mem_temp_c.max(hbm);
                 watch.power_sum += power;
+                watch.power_trace.push((start.elapsed().as_secs_f64(), power));
                 watch.core_sum += core;
                 watch.samples += 1;
             }
@@ -527,8 +539,12 @@ fn parse_banks(out: &str) -> Option<Banks> {
 /// Re-reads the memory banks after a trial at `ndiv`. Some(why) when a PLL
 /// is no longer at the clock that was set, or a partition lost its lock.
 fn pll_backoff(ndiv: u8) -> Option<String> {
-    read_banks();
-    let b = ui().lab.banks.clone()?;
+    if !read_banks() {
+        return Some("the memory PLLs could not be re-read after the load".into());
+    }
+    let Some(b) = ui().lab.banks.clone() else {
+        return Some("the memory PLLs could not be re-read after the load".into());
+    };
     let want = 13.5 * ndiv as f64;
     if let Some((i, m)) = b.pll.iter().enumerate().find(|(_, m)| (**m - want).abs() > 2.0) {
         return Some(format!("HBM PLL {i} is at {m:.1} MHz after the load, not {want:.1}"));
@@ -540,10 +556,11 @@ fn pll_backoff(ndiv: u8) -> Option<String> {
 }
 
 /// Reads the banks through the helper and shows them. Quiet: only the
-/// debug log sees the tool's output.
-fn read_banks() {
+/// debug log sees the tool's output. False when they could not be read.
+fn read_banks() -> bool {
     let (_, out) = run_cli(&["status".into(), "--detail".into()], false);
-    if let Some(mut b) = parse_banks(&out) {
+    let Some(mut b) = parse_banks(&out) else { return false };
+    {
         b.at = timestamp().split(' ').nth(1).unwrap_or("").to_string();
         let off = b.pll.iter().filter(|m| (*m - b.target_mhz).abs() > 1.0).count();
         let unlocked = b.locks.iter().filter(|l| **l != Some(true)).count();
@@ -552,6 +569,7 @@ fn read_banks() {
         }
         lab(|l| l.banks = Some(b));
     }
+    true
 }
 
 // ==========================================================================
@@ -794,10 +812,14 @@ fn efficiency_cli(args: &[String]) -> i32 {
     let (text, ok) = match open_gpus() {
         Err(e) => (format!("error={e}\r\n"), false),
         Ok(g) => match run_optimizer(&g, &opts, false) {
-            Ok(Some((best, stock, score))) => (
+            Ok(Some((best, stock, score, base))) => (
                 format!(
-                    "result=found\r\nwork_per_watt_pct={score:.1}\r\nkeep=power_w {} core_mhz {} (stock: power_w {} core_mhz {})\r\n\
+                    "result={}\r\nwork_per_watt_pct={score:.1}\r\nllm_speed_pct={:.1}\r\navg_power_w={:.1} (stock {:.1})\r\nkeep=power_w {} core_mhz {} (stock: power_w {} core_mhz {})\r\n\
                      note=power and clocks are back at stock; nothing was saved\r\n",
+                    if best.setting == stock { "stock (nothing beat stock)" } else { "found" },
+                    tune::speed_for(&best, &base, tune::Profile::Efficient),
+                    best.avg_power_w,
+                    base.avg_power_w,
                     best.setting.power_w, best.setting.core_mhz, stock.power_w, stock.core_mhz
                 ),
                 true,
@@ -1047,7 +1069,7 @@ impl tune::Rig for WinRig<'_> {
             settle.map_or("?".into(), |v| format!("{v:.0} °C")),
             settle_hbm.map_or("?".into(), |v| format!("{v:.0} °C")),
         ));
-        t.avg_power_w = watch.power_sum / n;
+        t.avg_power_w = watch.late_power();
         t.avg_core_mhz = watch.core_sum / n;
         t.bandwidth_gbs = f64::MAX;
         t.tensor_tflops = f64::MAX;
@@ -1175,7 +1197,7 @@ fn duration_text(seconds: u64) -> String {
 
 /// `memory` false keeps the HBM2 at stock: only NVML's power limit and core
 /// clocks are tuned, which needs no helper driver (and so no test signing).
-fn run_optimizer(g: &Gpus, opts: &Options, memory: bool) -> Result<Option<(tune::Trial, tune::Setting, f64)>, String> {
+fn run_optimizer(g: &Gpus, opts: &Options, memory: bool) -> Result<Option<(tune::Trial, tune::Setting, f64, tune::Trial)>, String> {
     let temps = g.limits(opts.temps());
     let stock = stock_ndiv();
     let (power_min, power_max, power_default, _) =
@@ -1308,7 +1330,7 @@ fn run_optimizer(g: &Gpus, opts: &Options, memory: bool) -> Result<Option<(tune:
                 l.values = trial_marks(&out.best).map(|v| v.unwrap_or(0.0));
                 l.values[T_FP32] = fp32;
             });
-            Ok(Some((out.best, limits.stock(), score)))
+            Ok(Some((out.best, limits.stock(), score, out.baseline)))
         }
     }
 }
