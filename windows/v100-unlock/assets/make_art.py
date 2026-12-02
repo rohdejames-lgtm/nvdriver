@@ -228,6 +228,20 @@ def icon_art(card):
     return tilted.crop(tilted.getbbox())
 
 
+def header_art(card, w, h):
+    """The card on a soft warm glow, for the window's dark header."""
+    glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    a = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(a).ellipse((w * 0.04, h * 0.10, w * 0.96, h * 0.98), fill=120)
+    glow.putalpha(a.filter(ImageFilter.GaussianBlur(w * 0.09)))
+    tint = Image.new("RGBA", (w, h), (201, 168, 106, 255))
+    tint.putalpha(glow.getchannel("A"))
+    out = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    out.alpha_composite(tint)
+    out.alpha_composite(fit(card, w, h, pad=0.02))
+    return out
+
+
 def write_ico(img, path):
     sizes = [16, 20, 24, 32, 40, 48, 64, 96, 128, 256]
     blobs = []
@@ -256,4 +270,4 @@ if __name__ == "__main__":
     card.save("card.png")
     write_ico(icon_art(card), "runv100.ico")
     for scale in (1, 2):
-        write_bgra(fit(card, 190 * scale, 104 * scale, pad=0.02), f"header@{scale}x.bgra")
+        write_bgra(header_art(card, 190 * scale, 104 * scale), f"header@{scale}x.bgra")

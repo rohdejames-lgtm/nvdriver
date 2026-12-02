@@ -62,7 +62,8 @@ mod win {
     use windows_sys::Win32::System::Threading::{
         CreateEventW, CreateMutexW, OpenEventW, OpenMutexW, SetEvent, WaitForSingleObject,
     };
-    use windows_sys::Win32::UI::Controls::{InitCommonControlsEx, INITCOMMONCONTROLSEX};
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+    use windows_sys::Win32::UI::Controls::{SetWindowTheme, DRAWITEMSTRUCT};
     use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
     use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
@@ -1068,9 +1069,14 @@ mod win {
     const EM_SETSEL: u32 = 0x00B1;
     const EM_REPLACESEL: u32 = 0x00C2;
     const EM_SETLIMITTEXT: u32 = 0x00C5;
+    const WM_PRINTCLIENT: u32 = 0x0318;
+    const WM_DRAWITEM: u32 = 0x002B;
+    const WM_CTLCOLOREDIT: u32 = 0x0133;
+    const BS_OWNERDRAW: u32 = 0x000B;
+    const ODS_SELECTED: u32 = 0x0001;
+    const ODS_DISABLED: u32 = 0x0004;
 
     const ID_LOG: i32 = 11;
-    const ID_PROGRESS: i32 = 12;
     const ID_COPY: i32 = 21;
     const ID_RESTORE: i32 = 22;
     const ID_UNINSTALL: i32 = 23;
@@ -1078,15 +1084,32 @@ mod win {
 
     // Layout at 96 dpi.
     const CW: i32 = 660;
-    const CH: i32 = 680;
-    const HEADER_H: i32 = 128;
-    const STEPS_Y: i32 = 140;
+    const CH: i32 = 690;
+    const HEADER_H: i32 = 132;
+    const STEPS_Y: i32 = 146;
     const ROW_H: i32 = 30;
     const BANNER_Y: i32 = STEPS_Y + ROW_H * STEP_COUNT as i32 + 8;
-    const BANNER_H: i32 = 74;
-    const PROGRESS_Y: i32 = BANNER_Y + BANNER_H + 10;
-    const LOG_Y: i32 = PROGRESS_Y + 20;
-    const BUTTON_Y: i32 = CH - 44;
+    const BANNER_H: i32 = 76;
+    const PROGRESS_Y: i32 = BANNER_Y + BANNER_H + 12;
+    const LOG_Y: i32 = PROGRESS_Y + 18;
+    const BUTTON_Y: i32 = CH - 48;
+
+    // Dark palette.
+    const BG: (u8, u8, u8) = (18, 20, 24);
+    const HEADER_TOP: (u8, u8, u8) = (32, 35, 42);
+    const HEADER_BOTTOM: (u8, u8, u8) = (20, 22, 27);
+    const GOLD: (u8, u8, u8) = (201, 168, 106);
+    const TEXT: (u8, u8, u8) = (232, 234, 237);
+    const MUTED: (u8, u8, u8) = (138, 145, 156);
+    const DIM: (u8, u8, u8) = (84, 90, 100);
+    const GREEN: (u8, u8, u8) = (52, 199, 123);
+    const RED: (u8, u8, u8) = (229, 83, 75);
+    const BLUE: (u8, u8, u8) = (76, 141, 255);
+    const AMBER: (u8, u8, u8) = (214, 154, 20);
+    const LOG_BG: (u8, u8, u8) = (11, 13, 16);
+    const LOG_TEXT: (u8, u8, u8) = (184, 192, 204);
+    const BUTTON: (u8, u8, u8) = (42, 47, 56);
+    const BUTTON_DOWN: (u8, u8, u8) = (58, 64, 75);
 
     struct Gdi {
         dpi: i32,
@@ -1098,6 +1121,7 @@ mod win {
         header: usize,
         header_w: i32,
         header_h: i32,
+        log_brush: usize,
     }
     static GDI: OnceLock<Gdi> = OnceLock::new();
     static CHILDREN: Mutex<Vec<(i32, usize)>> = Mutex::new(Vec::new());
@@ -1107,8 +1131,8 @@ mod win {
         v * dpi / 96
     }
 
-    fn rgb(r: u8, g: u8, b: u8) -> u32 {
-        r as u32 | (g as u32) << 8 | (b as u32) << 16
+    fn rgb(c: (u8, u8, u8)) -> u32 {
+        c.0 as u32 | (c.1 as u32) << 8 | (c.2 as u32) << 16
     }
 
     fn font(px: i32, weight: i32, face: &str, dpi: i32) -> usize {
@@ -1153,14 +1177,8 @@ mod win {
             header,
             header_w,
             header_h,
+            log_brush: unsafe { CreateSolidBrush(rgb(LOG_BG)) } as usize,
         });
-        unsafe {
-            let icc = INITCOMMONCONTROLSEX {
-                dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-                dwICC: 0x0000_0020, // ICC_PROGRESS_CLASS
-            };
-            InitCommonControlsEx(&icc);
-        }
         let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
         // MAKEINTRESOURCEW(1): the icon group written by build.rs
         #[allow(clippy::manual_dangling_ptr)]
@@ -1181,7 +1199,7 @@ mod win {
             hInstance: hinst,
             hIcon: big,
             hCursor: unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW) },
-            hbrBackground: unsafe { GetStockObject(WHITE_BRUSH) },
+            hbrBackground: std::ptr::null_mut(),
             lpszMenuName: std::ptr::null(),
             lpszClassName: class.as_ptr(),
             hIconSm: small,
@@ -1206,6 +1224,7 @@ mod win {
         if hwnd.is_null() {
             return 2;
         }
+        dark_title_bar(hwnd);
         create_children(hwnd, hinst);
         MAIN_HWND.store(hwnd as usize, Ordering::Release);
 
@@ -1234,28 +1253,42 @@ mod win {
         0
     }
 
+    /// Dark title bar (Windows 11) in the header's colour.
+    fn dark_title_bar(hwnd: HWND) {
+        let on: i32 = 1;
+        let caption = rgb(HEADER_TOP);
+        let text = rgb(TEXT);
+        unsafe {
+            DwmSetWindowAttribute(hwnd, 20, &on as *const i32 as *const c_void, 4); // USE_IMMERSIVE_DARK_MODE
+            DwmSetWindowAttribute(hwnd, 35, &caption as *const u32 as *const c_void, 4); // CAPTION_COLOR
+            DwmSetWindowAttribute(hwnd, 36, &text as *const u32 as *const c_void, 4); // TEXT_COLOR
+        }
+    }
+
     fn create_children(parent: HWND, hinst: *mut c_void) {
         let g = GDI.get().expect("gdi");
-        let make = |class: &str, text: &str, style: u32, ex: u32, x: i32, y: i32, w: i32, h: i32, id: i32, font: usize| {
+        let make = |class: &str, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: i32, font: usize| {
             let (c, t) = (wide(class), wide(text));
             let hwnd = unsafe {
-                CreateWindowExW(ex, c.as_ptr(), t.as_ptr(), WS_CHILD | WS_VISIBLE | style,
+                CreateWindowExW(0, c.as_ptr(), t.as_ptr(), WS_CHILD | WS_VISIBLE | style,
                     s(x), s(y), s(w), s(h), parent, id as usize as _, hinst, std::ptr::null())
             };
             unsafe { SendMessageW(hwnd, WM_SETFONT, font, 1) };
             CHILDREN.lock().unwrap_or_else(|e| e.into_inner()).push((id, hwnd as usize));
             hwnd
         };
-        let progress = make("msctls_progress32", "", 0, 0, 20, PROGRESS_Y, CW - 40, 10, ID_PROGRESS, g.body);
-        unsafe { SendMessageW(progress, 0x0406, 0, 100) }; // PBM_SETRANGE32
         let log_style = WS_VSCROLL | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32;
-        let log = make("EDIT", "", log_style, WS_EX_CLIENTEDGE, 20, LOG_Y, CW - 40, BUTTON_Y - LOG_Y - 12, ID_LOG, g.mono);
-        unsafe { SendMessageW(log, EM_SETLIMITTEXT, 0x7FFF_FFFE, 0) };
-        let button = BS_PUSHBUTTON as u32 | WS_TABSTOP;
-        make("BUTTON", "Copy debug log", button, 0, 20, BUTTON_Y, 140, 30, ID_COPY, g.body);
-        make("BUTTON", "Restore stock", button, 0, 170, BUTTON_Y, 120, 30, ID_RESTORE, g.body);
-        make("BUTTON", "Uninstall", button, 0, 300, BUTTON_Y, 100, 30, ID_UNINSTALL, g.body);
-        make("BUTTON", "Close", button, 0, CW - 120, BUTTON_Y, 100, 30, ID_CLOSE, g.body);
+        let log = make("EDIT", "", log_style, 21, LOG_Y + 1, CW - 42, BUTTON_Y - LOG_Y - 18, ID_LOG, g.mono);
+        unsafe {
+            SendMessageW(log, EM_SETLIMITTEXT, 0x7FFF_FFFE, 0);
+            let theme = wide("DarkMode_Explorer");
+            SetWindowTheme(log, theme.as_ptr(), std::ptr::null());
+        }
+        let button = BS_OWNERDRAW | WS_TABSTOP;
+        make("BUTTON", "Copy debug log", button, 20, BUTTON_Y, 150, 34, ID_COPY, g.bold);
+        make("BUTTON", "Restore stock", button, 180, BUTTON_Y, 130, 34, ID_RESTORE, g.bold);
+        make("BUTTON", "Uninstall", button, 320, BUTTON_Y, 110, 34, ID_UNINSTALL, g.bold);
+        make("BUTTON", "Close", button, CW - 130, BUTTON_Y, 110, 34, ID_CLOSE, g.bold);
     }
 
     fn child(id: i32) -> HWND {
@@ -1267,11 +1300,11 @@ mod win {
             .map_or(std::ptr::null_mut(), |(_, h)| *h as HWND)
     }
 
-    /// Moves state from `UI` into the controls.
+    /// Moves state from `UI` into the controls and repaints.
     fn apply_update(hwnd: HWND) {
-        let (new_log, progress, busy, menu, fail) = {
+        let (new_log, busy, menu, fail) = {
             let mut u = ui();
-            (std::mem::take(&mut u.new_log), u.progress, u.busy, u.menu, u.banner == BannerKind::Fail)
+            (std::mem::take(&mut u.new_log), u.busy, u.menu, u.banner == BannerKind::Fail)
         };
         if !new_log.is_empty() {
             let log = child(ID_LOG);
@@ -1283,13 +1316,13 @@ mod win {
             }
         }
         unsafe {
-            SendMessageW(child(ID_PROGRESS), 0x0402, progress as usize, 0); // PBM_SETPOS
             ShowWindow(child(ID_COPY), if fail { SW_SHOW } else { SW_HIDE });
             ShowWindow(child(ID_RESTORE), if menu { SW_SHOW } else { SW_HIDE });
             ShowWindow(child(ID_UNINSTALL), if menu { SW_SHOW } else { SW_HIDE });
             EnableWindow(child(ID_CLOSE), (!busy) as i32);
-            let r = RECT { left: 0, top: 0, right: s(CW), bottom: s(PROGRESS_Y) };
-            InvalidateRect(hwnd, &r, 1);
+            InvalidateRect(child(ID_CLOSE), std::ptr::null(), 0);
+            let r = RECT { left: 0, top: 0, right: s(CW), bottom: s(LOG_Y) };
+            InvalidateRect(hwnd, &r, 0);
         }
     }
 
@@ -1299,17 +1332,36 @@ mod win {
                 apply_update(hwnd);
                 0
             }
+            WM_ERASEBKGND => 1,
             WM_PAINT => {
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
                 let hdc = BeginPaint(hwnd, &mut ps);
-                paint(hdc);
+                // draw off screen, then copy in one go: no flicker, no half frames
+                let (w, h) = (s(CW), s(CH));
+                let mem = CreateCompatibleDC(hdc);
+                let bmp = CreateCompatibleBitmap(hdc, w, h);
+                let old = SelectObject(mem, bmp);
+                paint(mem);
+                BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+                SelectObject(mem, old);
+                DeleteObject(bmp);
+                DeleteDC(mem);
                 EndPaint(hwnd, &ps);
                 0
             }
-            WM_CTLCOLORSTATIC => {
-                // the read-only log: white, not dialog grey
-                SetBkColor(wparam as HDC, rgb(255, 255, 255));
-                GetStockObject(WHITE_BRUSH) as LRESULT
+            WM_PRINTCLIENT => {
+                paint(wparam as HDC);
+                0
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+                let hdc = wparam as HDC;
+                SetTextColor(hdc, rgb(LOG_TEXT));
+                SetBkColor(hdc, rgb(LOG_BG));
+                GDI.get().map_or(0, |g| g.log_brush as LRESULT)
+            }
+            WM_DRAWITEM => {
+                draw_button(&*(lparam as *const DRAWITEMSTRUCT));
+                1
             }
             WM_COMMAND => {
                 match (wparam & 0xFFFF) as i32 {
@@ -1346,6 +1398,29 @@ mod win {
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
+    }
+
+    /// Dark rounded buttons. Close is gold when it can be pressed; Copy debug
+    /// log is red because it only appears after a failure.
+    fn draw_button(item: &DRAWITEMSTRUCT) {
+        let g = GDI.get().expect("gdi");
+        let hdc = item.hDC;
+        let r = item.rcItem;
+        let id = item.CtlID as i32;
+        let down = item.itemState & ODS_SELECTED != 0;
+        let disabled = item.itemState & ODS_DISABLED != 0;
+        let (face, border, ink) = match id {
+            _ if disabled => (BUTTON, BUTTON, DIM),
+            ID_CLOSE => (if down { (170, 140, 86) } else { GOLD }, GOLD, (20, 18, 14)),
+            ID_COPY => (if down { (92, 38, 36) } else { (70, 30, 30) }, RED, (255, 190, 186)),
+            _ => (if down { BUTTON_DOWN } else { BUTTON }, (70, 76, 88), TEXT),
+        };
+        fill(hdc, r, rgb(BG));
+        rounded(hdc, r, s(10), rgb(face), rgb(border));
+        let mut buf = [0u16; 64];
+        let n = unsafe { GetWindowTextW(item.hwndItem, buf.as_mut_ptr(), buf.len() as i32) };
+        let label = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+        text(hdc, &label, r, g.bold, rgb(ink), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
     fn send_choice(choice: Choice) {
@@ -1398,9 +1473,27 @@ mod win {
         }
     }
 
+    fn rounded(hdc: HDC, area: RECT, radius: i32, face: u32, border: u32) {
+        unsafe {
+            let pen = CreatePen(PS_SOLID, s(1).max(1), border);
+            let brush = CreateSolidBrush(face);
+            let (op, ob) = (SelectObject(hdc, pen), SelectObject(hdc, brush));
+            RoundRect(hdc, area.left, area.top, area.right, area.bottom, radius, radius);
+            SelectObject(hdc, op);
+            SelectObject(hdc, ob);
+            DeleteObject(pen);
+            DeleteObject(brush);
+        }
+    }
+
     fn text(hdc: HDC, s_: &str, mut r: RECT, font: usize, color: u32, flags: u32) {
+        // DrawTextW faults on an empty buffer, so there is nothing to draw then.
+        if s_.is_empty() {
+            return;
+        }
         let mut w: Vec<u16> = OsStr::new(s_).encode_wide().collect();
         unsafe {
+            SetBkMode(hdc, TRANSPARENT as i32);
             SelectObject(hdc, font as HGDIOBJ);
             SetTextColor(hdc, color);
             DrawTextW(hdc, w.as_mut_ptr(), w.len() as i32, &mut r, flags);
@@ -1411,92 +1504,111 @@ mod win {
         RECT { left: s(l), top: s(t), right: s(r), bottom: s(b) }
     }
 
+    fn mix(a: (u8, u8, u8), b: (u8, u8, u8), t: i32, of: i32) -> (u8, u8, u8) {
+        let m = |x: u8, y: u8| (x as i32 + (y as i32 - x as i32) * t / of) as u8;
+        (m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
+    }
+
     fn paint(hdc: HDC) {
         let g = GDI.get().expect("gdi");
         let u = ui();
-        unsafe { SetBkMode(hdc, TRANSPARENT as i32) };
+        fill(hdc, rect(0, 0, CW, CH), rgb(BG));
 
-        // header: soft light gradient (like a product photo), card render, title
+        // header: dark gradient, the card on its glow, title, thin gold rule
         for i in 0..HEADER_H {
-            let t = i * 255 / HEADER_H;
-            let c = (246 - t * 22 / 255) as u8;
-            fill(hdc, rect(0, i, CW, i + 1), rgb(c, c, c.saturating_add(2)));
+            fill(hdc, rect(0, i, CW, i + 1), rgb(mix(HEADER_TOP, HEADER_BOTTOM, i, HEADER_H)));
         }
-        fill(hdc, rect(0, HEADER_H - 2, CW, HEADER_H), rgb(201, 176, 122));
+        fill(hdc, rect(0, HEADER_H - 2, CW, HEADER_H), rgb(GOLD));
         if g.header != 0 {
             unsafe {
                 let mem = CreateCompatibleDC(hdc);
                 let old = SelectObject(mem, g.header as HGDIOBJ);
                 let blend = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: 1 };
-                AlphaBlend(hdc, s(14), s(12), s(190), s(104), mem, 0, 0, g.header_w, g.header_h, blend);
+                AlphaBlend(hdc, s(14), s(14), s(190), s(104), mem, 0, 0, g.header_w, g.header_h, blend);
                 SelectObject(mem, old);
                 DeleteDC(mem);
             }
         }
-        text(hdc, "Tesla V100 HBM2 Unlock", rect(222, 26, CW - 16, 64), g.title, rgb(24, 26, 30), DT_SINGLELINE | DT_LEFT);
+        text(hdc, "Tesla V100 HBM2 Unlock", rect(222, 28, CW - 16, 66), g.title, rgb(TEXT), DT_SINGLELINE | DT_LEFT);
         let sub = if u.subtitle.is_empty() { "Starting..." } else { u.subtitle.as_str() };
-        text(hdc, sub, rect(224, 66, CW - 16, 90), g.sub, rgb(92, 96, 104), DT_SINGLELINE | DT_LEFT);
-        text(hdc, "Tesla V100-PCIE-32GB", rect(224, 90, CW - 16, 112), g.sub, rgb(150, 124, 70), DT_SINGLELINE | DT_LEFT);
+        text(hdc, sub, rect(224, 68, CW - 16, 92), g.sub, rgb(MUTED), DT_SINGLELINE | DT_LEFT);
+        text(hdc, "Tesla V100-PCIE-32GB", rect(224, 92, CW - 16, 114), g.sub, rgb(GOLD), DT_SINGLELINE | DT_LEFT);
 
         // steps
         for (i, (label, st, detail)) in u.steps.iter().enumerate() {
             let y = STEPS_Y + i as i32 * ROW_H;
-            marker(hdc, s(28), s(y + 5), s(18), *st);
+            if *st == St::Busy {
+                rounded(hdc, rect(16, y, CW - 16, y + ROW_H - 2), s(8), rgb((26, 36, 54)), rgb((26, 36, 54)));
+            }
+            marker(hdc, s(26), s(y + 5), s(18), *st);
             let (font, color) = match st {
-                St::Busy => (g.bold, rgb(20, 22, 26)),
-                St::Wait | St::Skip => (g.body, rgb(150, 154, 160)),
-                St::Fail => (g.bold, rgb(196, 48, 48)),
-                St::Ok => (g.body, rgb(30, 32, 36)),
+                St::Busy => (g.bold, TEXT),
+                St::Wait | St::Skip => (g.body, DIM),
+                St::Fail => (g.bold, RED),
+                St::Ok => (g.body, TEXT),
             };
-            text(hdc, label, rect(58, y + 4, 420, y + ROW_H), font, color, DT_SINGLELINE | DT_LEFT);
+            text(hdc, label, rect(56, y + 4, 420, y + ROW_H), font, rgb(color), DT_SINGLELINE | DT_LEFT);
             let detail = if *st == St::Busy && detail.is_empty() { "working..." } else { detail.as_str() };
-            let dcolor = if *st == St::Fail { rgb(196, 48, 48) } else { rgb(110, 116, 124) };
-            text(hdc, detail, rect(420, y + 4, CW - 24, y + ROW_H), g.body, dcolor, DT_SINGLELINE | DT_RIGHT);
+            let dcolor = match st {
+                St::Fail => RED,
+                St::Busy => BLUE,
+                _ => MUTED,
+            };
+            text(hdc, detail, rect(420, y + 4, CW - 26, y + ROW_H), g.body, rgb(dcolor), DT_SINGLELINE | DT_RIGHT);
         }
 
         // result banner
         let colors = match u.banner {
             BannerKind::None => None,
-            BannerKind::Pass => Some((rgb(232, 246, 236), rgb(46, 160, 80), rgb(18, 98, 44))),
-            BannerKind::Fail => Some((rgb(253, 236, 236), rgb(210, 66, 66), rgb(150, 30, 30))),
-            BannerKind::Info => Some((rgb(255, 246, 224), rgb(214, 150, 20), rgb(120, 80, 0))),
+            BannerKind::Pass => Some(((16, 41, 28), GREEN, (111, 227, 154))),
+            BannerKind::Fail => Some(((46, 20, 22), RED, (255, 138, 132))),
+            BannerKind::Info => Some(((44, 36, 18), AMBER, (242, 196, 106))),
         };
         if let Some((bg, border, fg)) = colors {
-            unsafe {
-                let pen = CreatePen(PS_SOLID, s(2), border);
-                let brush = CreateSolidBrush(bg);
-                let (op, ob) = (SelectObject(hdc, pen), SelectObject(hdc, brush));
-                RoundRect(hdc, s(20), s(BANNER_Y), s(CW - 20), s(BANNER_Y + BANNER_H), s(12), s(12));
-                SelectObject(hdc, op);
-                SelectObject(hdc, ob);
-                DeleteObject(pen);
-                DeleteObject(brush);
-            }
-            text(hdc, &u.banner_title, rect(34, BANNER_Y + 8, 120, BANNER_Y + 48), g.title, fg, DT_SINGLELINE | DT_LEFT);
-            text(hdc, &u.banner_text, rect(124, BANNER_Y + 8, CW - 32, BANNER_Y + BANNER_H - 4), g.body, fg,
+            rounded(hdc, rect(20, BANNER_Y, CW - 20, BANNER_Y + BANNER_H), s(14), rgb(bg), rgb(border));
+            fill(hdc, rect(20, BANNER_Y + 10, 24, BANNER_Y + BANNER_H - 10), rgb(border));
+            text(hdc, &u.banner_title, rect(38, BANNER_Y + 10, 130, BANNER_Y + 50), g.title, rgb(border), DT_SINGLELINE | DT_LEFT);
+            text(hdc, &u.banner_text, rect(132, BANNER_Y + 10, CW - 32, BANNER_Y + BANNER_H - 6), g.body, rgb(fg),
                 DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
         }
+
+        // progress bar
+        let track = rect(20, PROGRESS_Y, CW - 20, PROGRESS_Y + 6);
+        rounded(hdc, track, s(6), rgb((38, 42, 50)), rgb((38, 42, 50)));
+        let width = (track.right - track.left) * u.progress.min(100) as i32 / 100;
+        if width > s(6) {
+            let bar = match u.banner {
+                BannerKind::Fail => RED,
+                BannerKind::Info => AMBER,
+                BannerKind::Pass => GREEN,
+                BannerKind::None => GOLD,
+            };
+            rounded(hdc, RECT { left: track.left, top: track.top, right: track.left + width, bottom: track.bottom }, s(6), rgb(bar), rgb(bar));
+        }
+
+        // frame around the log
+        rounded(hdc, rect(20, LOG_Y, CW - 20, BUTTON_Y - 16), s(8), rgb(LOG_BG), rgb((44, 48, 56)));
     }
 
     fn marker(hdc: HDC, x: i32, y: i32, d: i32, st: St) {
         let (fill_c, line_c) = match st {
-            St::Wait => (rgb(255, 255, 255), rgb(190, 194, 200)),
-            St::Skip => (rgb(226, 228, 232), rgb(200, 204, 210)),
-            St::Busy => (rgb(52, 120, 220), rgb(52, 120, 220)),
-            St::Ok => (rgb(46, 160, 80), rgb(46, 160, 80)),
-            St::Fail => (rgb(210, 66, 66), rgb(210, 66, 66)),
+            St::Wait => (BG, (58, 63, 72)),
+            St::Skip => ((36, 40, 46), (36, 40, 46)),
+            St::Busy => (BLUE, BLUE),
+            St::Ok => (GREEN, GREEN),
+            St::Fail => (RED, RED),
         };
         unsafe {
-            let pen = CreatePen(PS_SOLID, s(2).max(1), line_c);
-            let brush = CreateSolidBrush(fill_c);
+            let pen = CreatePen(PS_SOLID, s(2).max(1), rgb(line_c));
+            let brush = CreateSolidBrush(rgb(fill_c));
             let (op, ob) = (SelectObject(hdc, pen), SelectObject(hdc, brush));
             Ellipse(hdc, x, y, x + d, y + d);
             SelectObject(hdc, op);
             SelectObject(hdc, ob);
             DeleteObject(pen);
             DeleteObject(brush);
-            let white = CreatePen(PS_SOLID, s(2).max(2), rgb(255, 255, 255));
-            let op = SelectObject(hdc, white);
+            let ink = CreatePen(PS_SOLID, s(2).max(2), rgb(BG));
+            let op = SelectObject(hdc, ink);
             let mut p = POINT { x: 0, y: 0 };
             match st {
                 St::Ok => {
@@ -1511,7 +1623,7 @@ mod win {
                     LineTo(hdc, x + d * 32 / 100, y + d * 68 / 100);
                 }
                 St::Busy => {
-                    let b = CreateSolidBrush(rgb(255, 255, 255));
+                    let b = CreateSolidBrush(rgb(TEXT));
                     let ob = SelectObject(hdc, b);
                     Ellipse(hdc, x + d * 35 / 100, y + d * 35 / 100, x + d * 65 / 100, y + d * 65 / 100);
                     SelectObject(hdc, ob);
@@ -1520,7 +1632,7 @@ mod win {
                 _ => {}
             }
             SelectObject(hdc, op);
-            DeleteObject(white);
+            DeleteObject(ink);
         }
     }
 
@@ -1609,7 +1721,7 @@ mod win {
             let mem = CreateCompatibleDC(screen);
             let bmp = CreateCompatibleBitmap(screen, w, h);
             let old = SelectObject(mem, bmp);
-            PrintWindow(hwnd, mem, 2); // PW_RENDERFULLCONTENT
+            PrintWindow(hwnd, mem, 2); // PW_RENDERFULLCONTENT: what the screen would show
             SelectObject(mem, old);
             let mut info: BITMAPINFO = std::mem::zeroed();
             info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
