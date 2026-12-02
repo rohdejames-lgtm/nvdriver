@@ -16,10 +16,18 @@
 //! copied with one button. Running it again while the watchdog is active
 //! shows the verified status with Restore and Uninstall buttons.
 //!
+//! The performance lab on the right (both off by default, chosen at start):
+//!   * Benchmark before and after: memory bandwidth, FP16 tensor and FP32
+//!     throughput at stock, then again at the new clocks.
+//!   * Optimize for AI: starts at stock and steps memory clock, core clock and
+//!     power one notch at a time under a temperature limit (83 °C default),
+//!     checking every result, then soaks the winner and saves it.
+//!
 //! Hidden modes: `--watchdog`, `--cli <v100-unlock args>` (used internally so
-//! the tool's output can be streamed into the window) and
-//! `--preview <file.bmp> <busy|pass|fail|active>` (renders the window to a
-//! bitmap for checking the layout).
+//! the tool's output can be streamed into the window), `--bench <file>`
+//! (stock benchmark to a file, changes nothing) and
+//! `--preview <file.bmp> <busy|pass|fail|active|lab|bench|optimize|result>`
+//! (renders the window to a bitmap for checking the layout).
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -35,6 +43,10 @@ fn main() {
 }
 
 #[cfg(windows)]
+#[path = "runv100_parts/gpu.rs"]
+mod gpu;
+
+#[cfg(windows)]
 mod win {
     use std::ffi::{c_void, OsStr};
     use std::io::{self, BufRead, BufReader, Read, Write};
@@ -42,7 +54,7 @@ mod win {
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc::{channel, Sender};
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
@@ -68,6 +80,10 @@ mod win {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
     use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    use v100_unlock::tune;
+
+    include!("runv100_parts/lab.rs");
 
     const DRIVER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/v100bar0.sys"));
     const HEADER_1X: &[u8] = include_bytes!("../../assets/header@1x.bgra");
@@ -98,6 +114,7 @@ mod win {
             Some("--watchdog") => return watchdog(&args[1..]),
             Some("--cli") => return v100_unlock::app::main(&args[1..]),
             Some("--preview") => return preview(&args[1..]),
+            Some("--bench") => return bench_cli(&args[1..]),
             _ => {}
         }
         if unsafe { IsUserAnAdmin() } == 0 {
@@ -146,6 +163,7 @@ mod win {
         progress: u32,
         busy: bool,
         menu: bool,
+        lab: Lab,
     }
 
     static UI: Mutex<Ui> = Mutex::new(Ui {
@@ -160,19 +178,23 @@ mod win {
         progress: 0,
         busy: true,
         menu: false,
+        lab: new_lab(),
     });
     static MAIN_HWND: AtomicUsize = AtomicUsize::new(0);
     static CHOICE: Mutex<Option<Sender<Choice>>> = Mutex::new(None);
 
     const WM_APP_UPDATE: u32 = WM_APP + 1;
-    const STEP_COUNT: usize = 7;
+    const STEP_COUNT: usize = 10;
     const S_ADMIN: usize = 0;
     const S_SIGN: usize = 1;
     const S_DRIVER: usize = 2;
     const S_ECC: usize = 3;
-    const S_CLOCK: usize = 4;
-    const S_WATCH: usize = 5;
-    const S_CHECK: usize = 6;
+    const S_BENCH1: usize = 4;
+    const S_OPT: usize = 5;
+    const S_CLOCK: usize = 6;
+    const S_WATCH: usize = 7;
+    const S_BENCH2: usize = 8;
+    const S_CHECK: usize = 9;
 
     fn ui() -> std::sync::MutexGuard<'static, Ui> {
         UI.lock().unwrap_or_else(|e| e.into_inner())
@@ -244,10 +266,21 @@ mod win {
             ("Windows test signing".into(), St::Wait, String::new()),
             ("Helper driver (v100bar0.sys)".into(), St::Wait, String::new()),
             ("Find Tesla V100 and check ECC".into(), St::Wait, String::new()),
-            (format!("Raise HBM2 clock to {} MHz", mhz(ndiv)), St::Wait, String::new()),
+            ("Benchmark before (stock)".into(), St::Wait, String::new()),
+            ("Optimize for AI".into(), St::Wait, String::new()),
+            (clock_label(ndiv), St::Wait, String::new()),
             ("Start ECC watchdog".into(), St::Wait, String::new()),
+            ("Benchmark after".into(), St::Wait, String::new()),
             ("Final check".into(), St::Wait, String::new()),
         ];
+    }
+
+    fn clock_label(ndiv: u32) -> String {
+        if ndiv == STOCK_NDIV as u32 {
+            "HBM2 clock: stock 877.5 MHz".into()
+        } else {
+            format!("Raise HBM2 clock to {} MHz", mhz(ndiv))
+        }
     }
 
     fn ask(question: &str) -> bool {
@@ -272,11 +305,16 @@ mod win {
             Ok(cfg) => cfg,
             Err(e) => {
                 init_steps(DEFAULT_NDIV);
+                lab_off("Fix RunV100.cfg first.");
                 fail(S_ADMIN, &e, false);
                 return;
             }
         };
         init_steps(cfg.ndiv);
+        lab(|l| {
+            l.max_temp = cfg.max_temp;
+            l.sync_temp = true;
+        });
         update(|u| {
             u.subtitle = format!(
                 "Target {} MHz memory (NDIV {}){}",
@@ -288,6 +326,7 @@ mod win {
         step(S_ADMIN, St::Ok, "elevated");
 
         if watchdog_running() {
+            lab_off("The overclock is already running. To benchmark or optimize, use Restore stock, then run RunV100 again.");
             active_menu(&cfg);
             return;
         }
@@ -331,6 +370,7 @@ mod win {
             for i in S_DRIVER..STEP_COUNT {
                 step(i, St::Skip, "");
             }
+            lab_off("The benchmark and optimizer need the helper driver, so they wait for test signing.");
             banner(BannerKind::Info, "Reboot needed", msg);
             return Err((usize::MAX, String::new(), false));
         }
@@ -345,6 +385,7 @@ mod win {
                 for i in S_DRIVER..STEP_COUNT {
                     step(i, St::Skip, "");
                 }
+                lab_off("Nothing was run.");
                 banner(BannerKind::Info, "Stopped", "The trip flag was kept. The card stays at stock clocks.");
                 return Err((usize::MAX, String::new(), false));
             }
@@ -353,7 +394,10 @@ mod win {
 
         // -- helper driver
         step(S_DRIVER, St::Busy, "installing");
-        install_driver().map_err(|e| (S_DRIVER, e, false))?;
+        install_driver().map_err(|e| {
+            lab_off("Nothing was run.");
+            (S_DRIVER, e, false)
+        })?;
         step(S_DRIVER, St::Ok, "running");
 
         // -- V100s and ECC
@@ -367,12 +411,14 @@ mod win {
         }
         let gpus = find_v100s();
         if gpus.is_empty() {
+            lab_off("No Tesla V100 found.");
             return Err((S_ECC, "nvidia-smi lists no Tesla V100 (or nvidia-smi did not answer)".into(), false));
         }
         let mut baseline = Vec::new();
         for id in &gpus {
             match read_ecc(id) {
                 Some(e) if e.uncorrected > 0 || e.pending => {
+                    lab_off("Nothing was run.");
                     return Err((S_ECC, format!(
                         "{id}: uncorrected ECC errors or a pending page retirement already this boot. Reboot, then try a lower ndiv."
                     ), false));
@@ -381,13 +427,86 @@ mod win {
                     say(&format!("{id}: ECC this boot: {} corrected, 0 uncorrected", e.corrected));
                     baseline.push((id.clone(), e));
                 }
-                None => return Err((S_ECC, format!("{id}: cannot read the ECC counters"), false)),
+                None => {
+                    lab_off("Nothing was run.");
+                    return Err((S_ECC, format!("{id}: cannot read the ECC counters"), false));
+                }
             }
         }
         step(S_ECC, St::Ok, &format!("{} card{}, ECC clean", gpus.len(), if gpus.len() == 1 { "" } else { "s" }));
 
+        // -- start options (the countdown has usually run out by now)
+        if !ui().lab.started {
+            step(S_BENCH1, St::Busy, "choose at right, then Start");
+        }
+        let opts = wait_for_start();
+        let mut cfg = cfg.clone();
+        let lab_gpus = if opts.bench || opts.optimize {
+            match open_gpus() {
+                Ok(g) => Some(g),
+                Err(e) => {
+                    say(&format!("Benchmark and optimizer unavailable: {e}"));
+                    lab_off(&format!("Unavailable: {e}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        // -- benchmark before
+        let mut before = None;
+        match &lab_gpus {
+            Some(g) if opts.bench => {
+                step(S_BENCH1, St::Busy, "running at stock");
+                match run_bench(g, "before (stock)", opts.max_temp) {
+                    Ok(b) => {
+                        step(S_BENCH1, St::Ok, &format!("{:.0} GB/s · {:.1} TFLOPS", b.bandwidth_gbs, b.tensor_tflops));
+                        lab(|l| l.before = bench_values(&b).map(Some));
+                        before = Some(b);
+                    }
+                    Err(e) => {
+                        say(&format!("Benchmark before: {e}"));
+                        step(S_BENCH1, St::Skip, if stop_requested() { "stopped" } else { "did not run" });
+                    }
+                }
+            }
+            _ => step(S_BENCH1, St::Skip, if opts.bench { "unavailable" } else { "off" }),
+        }
+
+        // -- optimizer
+        match &lab_gpus {
+            Some(g) if opts.optimize && !stop_requested() => {
+                step(S_OPT, St::Busy, &format!("max {} °C", opts.max_temp));
+                match run_optimizer(g, opts.max_temp) {
+                    Ok(Some((best, stock, score))) => {
+                        let s = best.setting;
+                        cfg.ndiv = s.ndiv as u32;
+                        cfg.core_mhz = if s.core_mhz == stock.core_mhz { 0 } else { s.core_mhz };
+                        cfg.power_w = if s.power_w == stock.power_w { 0 } else { s.power_w };
+                        cfg.max_temp = opts.max_temp;
+                        match cfg.save() {
+                            Ok(path) => say(&format!("Saved to {path} (the old file is RunV100.cfg.bak)")),
+                            Err(e) => say(&format!("Could not save RunV100.cfg ({e}); using the result for this run only")),
+                        }
+                        step(S_OPT, St::Ok, &format!("AI score {score:.0}"));
+                        update(|u| {
+                            u.steps[S_CLOCK].0 = clock_label(cfg.ndiv);
+                            u.subtitle = format!("Optimized: {}", setting_text(&s));
+                        });
+                    }
+                    Ok(None) => step(S_OPT, St::Skip, "stopped"),
+                    Err(e) => return Err((S_OPT, format!("optimizer: {e}"), true)),
+                }
+            }
+            _ => step(S_OPT, St::Skip, if opts.optimize { "unavailable" } else { "off" }),
+        }
+
         // -- clocks
         step(S_CLOCK, St::Busy, "");
+        if cfg.power_w > 0 {
+            apply_power(cfg.power_w, &gpus);
+        }
         if cfg.core_mhz > 0 {
             for id in &gpus {
                 let arg = format!("877,{}", cfg.core_mhz);
@@ -398,7 +517,12 @@ mod win {
                 }
             }
         }
-        let code = run_cli(&apply_args(cfg.ndiv), true).0;
+        let code = if cfg.ndiv == STOCK_NDIV as u32 {
+            say("Memory clock stays at stock (877.5 MHz).");
+            0
+        } else {
+            run_cli(&apply_args(cfg.ndiv), true).0
+        };
         match code {
             0 => {}
             2 | 3 => {
@@ -418,11 +542,57 @@ mod win {
         start_watchdog(cfg.ndiv, &baseline).map_err(|e| (S_WATCH, format!("the watchdog did not start: {e}"), true))?;
         step(S_WATCH, St::Ok, "every 30 s");
 
+        // -- benchmark after
+        let mut bench_line = String::new();
+        match (&lab_gpus, &before) {
+            (Some(g), Some(b)) if !stop_requested() => {
+                step(S_BENCH2, St::Busy, "running at the new clocks");
+                match run_bench(g, "after", opts.max_temp) {
+                    Ok(a) => {
+                        let (lines, summary) = compare(b, &a);
+                        for line in &lines {
+                            say(line);
+                        }
+                        let score = ai_score(a.bandwidth_gbs, a.tensor_tflops, b.bandwidth_gbs, b.tensor_tflops);
+                        step(S_BENCH2, St::Ok, &format!("{:.0} GB/s ({})", a.bandwidth_gbs, pct(a.bandwidth_gbs, b.bandwidth_gbs)));
+                        lab(|l| {
+                            l.score = Some(score);
+                            l.score_label = "after vs before".into();
+                            l.history.clear();
+                        });
+                        bench_line = summary;
+                    }
+                    Err(e) if e.contains("wrong") => {
+                        return Err((S_BENCH2, format!("benchmark at the new clocks: {e}"), true));
+                    }
+                    Err(e) => {
+                        say(&format!("Benchmark after: {e}"));
+                        step(S_BENCH2, St::Skip, if stop_requested() { "stopped" } else { "did not run" });
+                    }
+                }
+            }
+            _ => step(S_BENCH2, St::Skip, if opts.bench { "skipped" } else { "off" }),
+        }
+        lab(|l| {
+            if l.mode != LabMode::Off || l.score.is_some() {
+                l.mode = LabMode::Done;
+                l.phase = None;
+                l.clock = None;
+                l.title = match l.score {
+                    Some(v) => format!("Done: AI score {v:.0}"),
+                    None => "Done".into(),
+                };
+                l.lines.clear();
+                l.note = if bench_line.is_empty() { "Details are in the log on the left.".into() } else { bench_line.clone() };
+            }
+        });
+
         // -- final check
         step(S_CHECK, St::Busy, "");
         let summary = final_check(Some(cfg.ndiv), &baseline).map_err(|e| (S_CHECK, e, true))?;
         step(S_CHECK, St::Ok, "passed");
-        Ok(format!("{summary}\nECC clean, watchdog running. Safe to close this window."))
+        let bench_line = if bench_line.is_empty() { String::new() } else { format!("\n{bench_line}") };
+        Ok(format!("{summary}{bench_line}\nECC clean, watchdog running. Safe to close this window."))
     }
 
     /// Reads the clock back from every card and checks ECC and the watchdog.
@@ -463,6 +633,15 @@ mod win {
     }
 
     fn fail(at: usize, why: &str, applied: bool) {
+        lab(|l| {
+            if l.mode != LabMode::Off {
+                l.mode = LabMode::Off;
+                l.note = "Stopped: see the log on the left.".into();
+                l.phase = None;
+                l.clock = None;
+            }
+            l.started = true;
+        });
         if at == usize::MAX {
             update(|u| u.busy = false);
             save_debug("last-run.txt");
@@ -482,6 +661,7 @@ mod win {
             say("Putting stock clocks back...");
             stop_watchdog();
             let code = restore_with_retries(&mut |line| say(line));
+            reset_board_knobs();
             text.push_str(if code == 0 {
                 "\nStock clocks were put back."
             } else {
@@ -537,6 +717,7 @@ mod win {
             }
             Choice::Uninstall => uninstall(),
         };
+        reset_board_knobs();
         if code == 0 {
             let what = match choice {
                 Choice::Restore => "Stock clocks restored (877.5 MHz).",
@@ -571,10 +752,18 @@ mod win {
     // Config
     // ======================================================================
 
+    #[derive(Clone)]
     struct Config {
         ndiv: u32,
         core_mhz: u32,
+        /// Board power limit, W; 0 = leave NVIDIA's setting alone.
+        power_w: u32,
+        /// The optimizer's temperature limit, °C.
+        max_temp: u32,
     }
+
+    const CONFIG_HELP: &str = "# ndiv: HBM2 clock = 13.5 MHz x ndiv. 65 = stock 877.5 MHz, 72 = 972,\r\n\
+        # 75 = 1012, 78 = 1053 (+20%), 80 = 1080, 82 = 1107. Allowed 65..82.\r\n";
 
     impl Config {
         fn path() -> PathBuf {
@@ -586,18 +775,12 @@ mod win {
             let text = match std::fs::read_to_string(&path) {
                 Ok(text) => text,
                 Err(_) => {
-                    let default = "# RunV100 settings\r\n\
-                        # ndiv: HBM2 clock = 13.5 MHz x ndiv. 65 = stock 877 MHz, 72 = 972,\r\n\
-                        # 75 = 1012, 78 = 1053 (+20%), 80 = 1080, 82 = 1107. Allowed 66..82.\r\n\
-                        ndiv=78\r\n\
-                        # core_mhz: NVIDIA application clock for the core, 0 = leave alone.\r\n\
-                        # V100 PCIe allows up to 1380; stock is 1230.\r\n\
-                        core_mhz=0\r\n";
-                    let _ = std::fs::write(&path, default);
-                    default.to_string()
+                    let default = Config { ndiv: DEFAULT_NDIV, core_mhz: 0, power_w: 0, max_temp: DEFAULT_MAX_TEMP }.text("");
+                    let _ = std::fs::write(&path, &default);
+                    default
                 }
             };
-            let mut cfg = Config { ndiv: DEFAULT_NDIV, core_mhz: 0 };
+            let mut cfg = Config { ndiv: DEFAULT_NDIV, core_mhz: 0, power_w: 0, max_temp: DEFAULT_MAX_TEMP };
             for line in text.lines() {
                 let line = line.trim();
                 if line.is_empty() || line.starts_with('#') {
@@ -614,15 +797,46 @@ mod win {
                     .parse()
                     .map_err(|_| format!("{}: '{line}' is not a number", path.display()))?;
                 match key.trim() {
-                    "ndiv" if (66..=82).contains(&value) => cfg.ndiv = value,
-                    "core_mhz" if value == 0 || (877..=1380).contains(&value) => cfg.core_mhz = value,
-                    "ndiv" => return Err(format!("{}: ndiv must be 66..82", path.display())),
-                    "core_mhz" => return Err(format!("{}: core_mhz must be 0 or 877..1380", path.display())),
+                    "ndiv" if (65..=82).contains(&value) => cfg.ndiv = value,
+                    "core_mhz" if value == 0 || (500..=1600).contains(&value) => cfg.core_mhz = value,
+                    "power_w" if value == 0 || (100..=400).contains(&value) => cfg.power_w = value,
+                    "max_temp" if (MIN_TEMP..=MAX_TEMP).contains(&value) => cfg.max_temp = value,
+                    "ndiv" => return Err(format!("{}: ndiv must be 65..82", path.display())),
+                    "core_mhz" => return Err(format!("{}: core_mhz must be 0 or 500..1600", path.display())),
+                    "power_w" => return Err(format!("{}: power_w must be 0 or 100..400", path.display())),
+                    "max_temp" => return Err(format!("{}: max_temp must be {MIN_TEMP}..{MAX_TEMP}", path.display())),
                     other => return Err(format!("{}: unknown setting '{other}'", path.display())),
                 }
             }
-            dbg(&format!("config {}: ndiv={} core_mhz={}", path.display(), cfg.ndiv, cfg.core_mhz));
+            dbg(&format!(
+                "config {}: ndiv={} core_mhz={} power_w={} max_temp={}",
+                path.display(), cfg.ndiv, cfg.core_mhz, cfg.power_w, cfg.max_temp
+            ));
             Ok(cfg)
+        }
+
+        fn text(&self, note: &str) -> String {
+            format!(
+                "# RunV100 settings{note}\r\n{CONFIG_HELP}ndiv={}\r\n\
+                 # core_mhz: NVIDIA application clock for the core, 0 = leave alone.\r\n\
+                 # V100 PCIe allows up to 1380; stock is 1230.\r\n\
+                 core_mhz={}\r\n\
+                 # power_w: board power limit in W, 0 = leave alone (V100 PCIe stock 250).\r\n\
+                 power_w={}\r\n\
+                 # max_temp: the optimizer's temperature limit in °C, {MIN_TEMP}..{MAX_TEMP}.\r\n\
+                 max_temp={}\r\n",
+                self.ndiv, self.core_mhz, self.power_w, self.max_temp
+            )
+        }
+
+        /// Writes the file (the old one becomes RunV100.cfg.bak).
+        fn save(&self) -> io::Result<String> {
+            let path = Self::path();
+            if path.exists() {
+                std::fs::copy(&path, path.with_extension("cfg.bak"))?;
+            }
+            std::fs::write(&path, self.text(&format!(" (written by the optimizer {})", timestamp())))?;
+            Ok(path.display().to_string())
         }
     }
 
@@ -1086,13 +1300,13 @@ mod win {
     const ID_CLOSE: i32 = 24;
 
     // Layout at 96 dpi.
-    const CW: i32 = 660;
-    const CH: i32 = 706;
+    const CW: i32 = 1060;
+    const CH: i32 = 740;
     const HEADER_H: i32 = 132;
-    const STEPS_Y: i32 = 146;
-    const ROW_H: i32 = 30;
+    const STEPS_Y: i32 = 144;
+    const ROW_H: i32 = 26;
     const BANNER_Y: i32 = STEPS_Y + ROW_H * STEP_COUNT as i32 + 8;
-    const BANNER_H: i32 = 92;
+    const BANNER_H: i32 = 84;
     const PROGRESS_Y: i32 = BANNER_Y + BANNER_H + 12;
     const LOG_Y: i32 = PROGRESS_Y + 18;
     const BUTTON_Y: i32 = CH - 48;
@@ -1121,6 +1335,8 @@ mod win {
         body: usize,
         bold: usize,
         mono: usize,
+        small: usize,
+        tiny: usize,
         header: usize,
         header_w: i32,
         header_h: i32,
@@ -1177,6 +1393,8 @@ mod win {
             body: font(15, 400, "Segoe UI", dpi),
             bold: font(15, 600, "Segoe UI", dpi),
             mono: font(13, 400, "Consolas", dpi),
+            small: font(12, 700, "Segoe UI", dpi),
+            tiny: font(12, 400, "Segoe UI", dpi),
             header,
             header_w,
             header_h,
@@ -1246,7 +1464,10 @@ mod win {
         unsafe {
             ShowWindow(hwnd, SW_SHOWNORMAL);
             SetForegroundWindow(hwnd);
+            SetTimer(hwnd, TIMER_ANIM, 33, None);
+            SetTimer(hwnd, TIMER_COUNT, 1000, None);
         }
+        apply_update(hwnd);
         std::thread::spawn(worker);
         let mut msg: MSG = unsafe { std::mem::zeroed() };
         while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
@@ -1283,7 +1504,7 @@ mod win {
             hwnd
         };
         let log_style = WS_VSCROLL | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32;
-        let log = make("EDIT", "", log_style, 21, LOG_Y + 1, CW - 42, BUTTON_Y - LOG_Y - 18, ID_LOG, g.mono);
+        let log = make("EDIT", "", log_style, 21, LOG_Y + 1, LW - 42, BUTTON_Y - LOG_Y - 18, ID_LOG, g.mono);
         unsafe {
             SendMessageW(log, EM_SETLIMITTEXT, 0x7FFF_FFFE, 0);
             let theme = wide("DarkMode_Explorer");
@@ -1294,6 +1515,7 @@ mod win {
         make("BUTTON", "Restore stock", button, 180, BUTTON_Y, 130, 34, ID_RESTORE, g.bold);
         make("BUTTON", "Uninstall", button, 320, BUTTON_Y, 110, 34, ID_UNINSTALL, g.bold);
         make("BUTTON", "Close", button, CW - 130, BUTTON_Y, 110, 34, ID_CLOSE, g.bold);
+        create_lab_controls(&make, g);
     }
 
     fn child(id: i32) -> HWND {
@@ -1326,9 +1548,10 @@ mod win {
             ShowWindow(child(ID_UNINSTALL), if menu { SW_SHOW } else { SW_HIDE });
             EnableWindow(child(ID_CLOSE), (!busy) as i32);
             InvalidateRect(child(ID_CLOSE), std::ptr::null(), 0);
-            let r = RECT { left: 0, top: 0, right: s(CW), bottom: s(LOG_Y) };
+            let r = RECT { left: 0, top: 0, right: s(LW), bottom: s(LOG_Y) };
             InvalidateRect(hwnd, &r, 0);
         }
+        apply_lab_update(hwnd);
     }
 
     unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -1358,17 +1581,28 @@ mod win {
                 paint(wparam as HDC);
                 0
             }
+            WM_TIMER => {
+                lab_timer(hwnd, wparam);
+                0
+            }
             WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
                 let hdc = wparam as HDC;
-                SetTextColor(hdc, rgb(LOG_TEXT));
+                SetTextColor(hdc, rgb(if lparam as HWND == child(ID_TEMP) { TEXT } else { LOG_TEXT }));
                 SetBkColor(hdc, rgb(LOG_BG));
                 GDI.get().map_or(0, |g| g.log_brush as LRESULT)
             }
             WM_DRAWITEM => {
-                draw_button(&*(lparam as *const DRAWITEMSTRUCT));
+                let item = &*(lparam as *const DRAWITEMSTRUCT);
+                if !GDI.get().is_some_and(|g| draw_lab_button(item, g)) {
+                    draw_button(item);
+                }
                 1
             }
             WM_COMMAND => {
+                if lab_command(hwnd, (wparam & 0xFFFF) as i32, ((wparam >> 16) & 0xFFFF) as u32) {
+                    apply_update(hwnd);
+                    return 0;
+                }
                 match (wparam & 0xFFFF) as i32 {
                     ID_COPY => copy_debug(hwnd),
                     ID_RESTORE => send_choice(Choice::Restore),
@@ -1390,7 +1624,13 @@ mod win {
             }
             WM_CLOSE => {
                 if ui().busy {
-                    let (text, title) = (wide("Please wait: RunV100 is still working."), wide("RunV100"));
+                    let running = matches!(ui().lab.mode, LabMode::Bench | LabMode::Optimize);
+                    let msg = if running {
+                        "Please wait: RunV100 is still working.\n\nTo end the benchmark or optimizer early, press Stop: it puts stock settings back first."
+                    } else {
+                        "Please wait: RunV100 is still working."
+                    };
+                    let (text, title) = (wide(msg), wide("RunV100"));
                     MessageBoxW(hwnd, text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION);
                 } else {
                     DestroyWindow(hwnd);
@@ -1543,23 +1783,23 @@ mod win {
         for (i, (label, st, detail)) in u.steps.iter().enumerate() {
             let y = STEPS_Y + i as i32 * ROW_H;
             if *st == St::Busy {
-                rounded(hdc, rect(16, y, CW - 16, y + ROW_H - 2), s(8), rgb((26, 36, 54)), rgb((26, 36, 54)));
+                rounded(hdc, rect(16, y, LW - 16, y + ROW_H - 2), s(8), rgb((26, 36, 54)), rgb((26, 36, 54)));
             }
-            marker(hdc, s(26), s(y + 5), s(18), *st);
+            marker(hdc, s(26), s(y + 4), s(17), *st);
             let (font, color) = match st {
                 St::Busy => (g.bold, TEXT),
                 St::Wait | St::Skip => (g.body, DIM),
                 St::Fail => (g.bold, RED),
                 St::Ok => (g.body, TEXT),
             };
-            text(hdc, label, rect(56, y + 4, 420, y + ROW_H), font, rgb(color), DT_SINGLELINE | DT_LEFT);
+            text(hdc, label, rect(56, y + 3, 400, y + ROW_H), font, rgb(color), DT_SINGLELINE | DT_LEFT);
             let detail = if *st == St::Busy && detail.is_empty() { "working..." } else { detail.as_str() };
             let dcolor = match st {
                 St::Fail => RED,
                 St::Busy => BLUE,
                 _ => MUTED,
             };
-            text(hdc, detail, rect(420, y + 4, CW - 26, y + ROW_H), g.body, rgb(dcolor), DT_SINGLELINE | DT_RIGHT);
+            text(hdc, detail, rect(400, y + 3, LW - 26, y + ROW_H), g.body, rgb(dcolor), DT_SINGLELINE | DT_RIGHT | DT_END_ELLIPSIS);
         }
 
         // result banner
@@ -1570,15 +1810,15 @@ mod win {
             BannerKind::Info => Some(((44, 36, 18), AMBER, (242, 196, 106))),
         };
         if let Some((bg, border, fg)) = colors {
-            rounded(hdc, rect(20, BANNER_Y, CW - 20, BANNER_Y + BANNER_H), s(14), rgb(bg), rgb(border));
+            rounded(hdc, rect(20, BANNER_Y, LW - 20, BANNER_Y + BANNER_H), s(14), rgb(bg), rgb(border));
             fill(hdc, rect(20, BANNER_Y + 10, 24, BANNER_Y + BANNER_H - 10), rgb(border));
             text(hdc, &u.banner_title, rect(38, BANNER_Y + 10, 130, BANNER_Y + 50), g.title, rgb(border), DT_SINGLELINE | DT_LEFT);
-            text(hdc, &u.banner_text, rect(132, BANNER_Y + 10, CW - 32, BANNER_Y + BANNER_H - 6), g.body, rgb(fg),
+            text(hdc, &u.banner_text, rect(132, BANNER_Y + 8, LW - 32, BANNER_Y + BANNER_H - 4), g.body, rgb(fg),
                 DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
         }
 
         // progress bar
-        let track = rect(20, PROGRESS_Y, CW - 20, PROGRESS_Y + 6);
+        let track = rect(20, PROGRESS_Y, LW - 20, PROGRESS_Y + 6);
         rounded(hdc, track, s(6), rgb((38, 42, 50)), rgb((38, 42, 50)));
         let width = (track.right - track.left) * u.progress.min(100) as i32 / 100;
         if width > s(6) {
@@ -1592,7 +1832,9 @@ mod win {
         }
 
         // frame around the log
-        rounded(hdc, rect(20, LOG_Y, CW - 20, BUTTON_Y - 16), s(8), rgb(LOG_BG), rgb((44, 48, 56)));
+        rounded(hdc, rect(20, LOG_Y, LW - 20, BUTTON_Y - 16), s(8), rgb(LOG_BG), rgb((44, 48, 56)));
+
+        paint_lab(hdc, g, &u);
     }
 
     fn marker(hdc: HDC, x: i32, y: i32, d: i32, st: St) {
@@ -1655,11 +1897,52 @@ mod win {
         init_steps(78);
         let mut u = ui();
         u.subtitle = "Target 1053.0 MHz memory (NDIV 78)".into();
-        let details = ["elevated", "on", "running", "1 card, ECC clean", "1053.0 MHz", "every 30 s", "passed"];
+        let details = ["elevated", "on", "running", "1 card, ECC clean", "off", "off", "1053.0 MHz", "every 30 s", "off", "passed"];
         for (i, d) in details.iter().enumerate() {
-            u.steps[i].1 = St::Ok;
+            u.steps[i].1 = if *d == "off" { St::Skip } else { St::Ok };
             u.steps[i].2 = d.to_string();
         }
+        if matches!(mode, "lab" | "bench" | "optimize" | "result") {
+            demo_lab(mode, &mut u);
+            let upto = match mode {
+                "lab" => S_BENCH1,
+                "bench" => S_BENCH1,
+                "optimize" => S_OPT,
+                _ => STEP_COUNT,
+            };
+            u.steps[S_BENCH1].2 = "742 GB/s · 91.3 TFLOPS".into();
+            u.steps[S_BENCH1].1 = St::Ok;
+            u.steps[S_OPT].2 = "AI score 111".into();
+            u.steps[S_OPT].1 = St::Ok;
+            u.steps[S_BENCH2].2 = "889 GB/s (+20%)".into();
+            u.steps[S_BENCH2].1 = St::Ok;
+            for step in u.steps.iter_mut().skip(upto) {
+                step.1 = St::Wait;
+                step.2.clear();
+            }
+            if upto < STEP_COUNT {
+                u.steps[upto].1 = St::Busy;
+                u.steps[upto].2 = if mode == "lab" { "choose at right, then Start".into() } else { String::new() };
+                u.busy = true;
+                u.progress = (upto * 100 / STEP_COUNT) as u32;
+                u.new_log = "31:00.0: ECC this boot: 0 corrected, 0 uncorrected\r\n".into();
+                if mode == "optimize" {
+                    u.new_log.push_str("Optimizer: max 83 °C. Memory NDIV [65, 69, 72, 75, 78, 80, 82], core [1230, 1260, 1290, 1320, 1350, 1380] MHz\r\n\
+                        Trial 1 (Stock): memory 877.5 MHz (NDIV 65), core 1230 MHz, 250 W\r\n  -> Pass: 742 GB/s, 91.3 TFLOPS, 66 °C, 221 W, score 100\r\n\
+                        Trial 5 (Memory): memory 1080.0 MHz (NDIV 80), core 1230 MHz, 250 W\r\n  -> 31:00.0: copied data changed at word 18446\r\n  -> Errors: score 0\r\n\
+                        Trial 6 (Core): memory 1053.0 MHz (NDIV 78), core 1290 MHz, 250 W\r\n");
+                }
+            } else {
+                u.subtitle = "Optimized: memory 1053.0 MHz (NDIV 78), core 1290 MHz, 250 W".into();
+                u.banner = BannerKind::Pass;
+                u.banner_title = "PASS".into();
+                u.banner_text = "HBM2 measured at 1053.0 MHz on 1 Tesla V100.\nMemory 742 -> 889 GB/s (+20%), tensor +6% -> AI score 114.\nECC clean, watchdog running. Safe to close this window.".into();
+                u.progress = 100;
+            }
+            return;
+        }
+        u.lab.mode = LabMode::Off;
+        u.lab.note = "Benchmark and optimizer are off for this run.".into();
         u.new_log = "31:00.0: ECC this boot: 0 corrected, 0 uncorrected\r\nFound V100-PCIE-32GB\r\n\
             31:00.0 · 877.5 MHz\r\n31:00.0 · 1053.0 MHz · locked in 0.2 ms\r\n31:00.0 · metered 1053.0 MHz\r\n\r\n\
             done: hbm 877.5 → 1053.0 MHz (+20%) · 1 card\r\n"

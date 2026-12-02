@@ -1,0 +1,1264 @@
+// The performance lab: the optional before/after benchmark, the optimizer
+// and the animated "tubes" on the right of the window.
+//
+// Included into `mod win` of runv100.rs, so it shares its helpers (say, dbg,
+// update, run_cli, the drawing functions and the palette).
+
+// ==========================================================================
+// State shown on the right panel
+// ==========================================================================
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum LabMode {
+    /// The start options are on screen.
+    Options,
+    /// Nothing running; `lab.note` explains.
+    Off,
+    Bench,
+    Optimize,
+    Done,
+}
+
+/// Tubes: memory GB/s, tensor TFLOPS, FP32 TFLOPS, core MHz, temp °C, power W.
+const T_MEM: usize = 0;
+const T_TENSOR: usize = 1;
+const T_FP32: usize = 2;
+const T_CORE: usize = 3;
+const T_TEMP: usize = 4;
+const T_POWER: usize = 5;
+const TUBE_COUNT: usize = 6;
+const TUBES: [(&str, &str); TUBE_COUNT] =
+    [("Memory", "GB/s"), ("Tensor", "TFLOPS"), ("FP32", "TFLOPS"), ("Core", "MHz"), ("Temp", "°C"), ("Power", "W")];
+const TUBE_FULL: [f64; TUBE_COUNT] = [1100.0, 130.0, 18.0, 1500.0, 100.0, 300.0];
+const TEAL: (u8, u8, u8) = (64, 208, 176);
+const VIOLET: (u8, u8, u8) = (167, 128, 255);
+const PANEL: (u8, u8, u8) = (24, 27, 33);
+
+const COUNTDOWN_S: i32 = 10;
+const MIN_TEMP: u32 = 60;
+const MAX_TEMP: u32 = 87;
+const DEFAULT_MAX_TEMP: u32 = 83;
+const TRIAL_S: u64 = 25;
+const SOAK_S: u64 = 120;
+
+struct Lab {
+    mode: LabMode,
+    bench: bool,
+    optimize: bool,
+    max_temp: u32,
+    /// Seconds left before Start presses itself; -1 once the user touched
+    /// an option (then only Start starts).
+    countdown: i32,
+    started: bool,
+    /// The edit box should be refilled from `max_temp`.
+    sync_temp: bool,
+    title: String,
+    lines: Vec<String>,
+    note: String,
+    phase: Option<tune::Phase>,
+    /// Time bar for the running trial: (started, length).
+    clock: Option<(Instant, Duration)>,
+    values: [f64; TUBE_COUNT],
+    measured: [bool; TUBE_COUNT],
+    before: [Option<f64>; TUBE_COUNT],
+    limit: [Option<f64>; TUBE_COUNT],
+    full: [f64; TUBE_COUNT],
+    score: Option<f64>,
+    score_label: String,
+    /// (score, verdict, best so far) per optimizer trial.
+    history: Vec<(f64, tune::Verdict, bool)>,
+}
+
+const fn new_lab() -> Lab {
+    Lab {
+        mode: LabMode::Options,
+        bench: false,
+        optimize: false,
+        max_temp: DEFAULT_MAX_TEMP,
+        countdown: COUNTDOWN_S,
+        started: false,
+        sync_temp: true,
+        title: String::new(),
+        lines: Vec::new(),
+        note: String::new(),
+        phase: None,
+        clock: None,
+        values: [0.0; TUBE_COUNT],
+        measured: [false; TUBE_COUNT],
+        before: [None; TUBE_COUNT],
+        limit: [None; TUBE_COUNT],
+        full: TUBE_FULL,
+        score: None,
+        score_label: String::new(),
+        history: Vec::new(),
+    }
+}
+
+/// Eased tube levels and the wave phase; window thread only.
+struct Anim {
+    shown: [f64; TUBE_COUNT],
+    t: f64,
+}
+static ANIM: Mutex<Anim> = Mutex::new(Anim { shown: [0.0; TUBE_COUNT], t: 0.0 });
+static STOP: AtomicBool = AtomicBool::new(false);
+
+fn anim() -> std::sync::MutexGuard<'static, Anim> {
+    ANIM.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lab(f: impl FnOnce(&mut Lab)) {
+    update(|u| f(&mut u.lab));
+}
+
+fn stop_requested() -> bool {
+    STOP.load(Ordering::Relaxed)
+}
+
+/// The options the user started with.
+#[derive(Clone, Copy, Debug)]
+struct Options {
+    bench: bool,
+    optimize: bool,
+    max_temp: u32,
+}
+
+/// Waits for Start (pressed, or the countdown ran out).
+fn wait_for_start() -> Options {
+    loop {
+        {
+            let u = ui();
+            if u.lab.started {
+                return Options { bench: u.lab.bench, optimize: u.lab.optimize, max_temp: u.lab.max_temp };
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The options are no longer offered (an early stop, or the active menu).
+fn lab_off(note: &str) {
+    lab(|l| {
+        l.mode = LabMode::Off;
+        l.note = note.to_string();
+        l.started = true;
+    });
+}
+
+// ==========================================================================
+// GPUs: CUDA for the work, NVML for temperature, power and clocks
+// ==========================================================================
+
+struct Card {
+    dev: crate::gpu::Device,
+    nvml: crate::gpu::Handle,
+}
+
+struct Gpus {
+    cuda: crate::gpu::Cuda,
+    nvml: crate::gpu::Nvml,
+    cards: Vec<Card>,
+}
+
+fn open_gpus() -> Result<Gpus, String> {
+    let cuda = crate::gpu::Cuda::load()?;
+    let nvml = crate::gpu::Nvml::load()?;
+    let devs = cuda.v100s()?;
+    if devs.is_empty() {
+        return Err("CUDA sees no Tesla V100".into());
+    }
+    let mut cards = Vec::new();
+    for dev in devs {
+        let h = nvml.handle(&dev.bus_id)?;
+        dbg(&format!("cuda {}: {} at {}, {} SMs", dev.ordinal, dev.name, dev.bus_id, dev.sms));
+        cards.push(Card { dev, nvml: h });
+    }
+    if let Some((lo, hi, def, cur)) = nvml.power_limits(cards[0].nvml) {
+        dbg(&format!("power limits: min {lo} W, max {hi} W, default {def} W, now {cur} W"));
+        lab(|l| {
+            l.limit[T_POWER] = Some(cur as f64);
+            l.full[T_POWER] = (hi as f64).max(TUBE_FULL[T_POWER]);
+        });
+    }
+    Ok(Gpus { cuda, nvml, cards })
+}
+
+/// What NVML saw while work ran.
+#[derive(Default)]
+struct Watch {
+    max_temp_c: u32,
+    power_sum: f64,
+    core_sum: f64,
+    samples: u32,
+    too_hot: bool,
+}
+
+/// Runs `work` on every card at once. Meanwhile samples NVML every 250 ms
+/// into the tubes, and halts the work on Stop, at `max_temp` or after `limit`.
+fn monitored<T: Send>(
+    g: &Gpus,
+    limit: Option<Duration>,
+    max_temp: u32,
+    work: impl Fn(&crate::gpu::Cuda, &crate::gpu::Device, &crate::gpu::Live, &AtomicBool) -> Result<T, String> + Sync,
+) -> (Vec<Result<T, String>>, Watch) {
+    use crate::gpu::Live;
+    let lives: Vec<Live> = g.cards.iter().map(|_| Live::default()).collect();
+    let halt = AtomicBool::new(false);
+    let mut watch = Watch::default();
+    let start = Instant::now();
+    let results = std::thread::scope(|scope| {
+        let (work, halt_ref) = (&work, &halt);
+        let handles: Vec<_> = g
+            .cards
+            .iter()
+            .zip(&lives)
+            .map(|(card, live)| scope.spawn(move || work(&g.cuda, &card.dev, live, halt_ref)))
+            .collect();
+        while !handles.iter().all(|h| h.is_finished()) {
+            std::thread::sleep(Duration::from_millis(250));
+            let samples: Vec<_> = g.cards.iter().filter_map(|c| g.nvml.sample(c.nvml)).collect();
+            let n = lives.len().max(1) as f64;
+            let avg = |f: fn(&Live) -> f64| lives.iter().map(f).sum::<f64>() / n;
+            let bw = avg(|l| Live::get(&l.bandwidth));
+            let tc = avg(|l| Live::get(&l.tensor));
+            let fp = avg(|l| Live::get(&l.fp32));
+            let temp = samples.iter().map(|s| s.temp_c).max().unwrap_or(0);
+            let power = samples.iter().map(|s| s.power_w).fold(0.0, f64::max);
+            let core = samples.iter().map(|s| s.core_mhz as f64).sum::<f64>() / samples.len().max(1) as f64;
+            if !samples.is_empty() {
+                watch.max_temp_c = watch.max_temp_c.max(temp);
+                watch.power_sum += power;
+                watch.core_sum += core;
+                watch.samples += 1;
+            }
+            lab(|l| {
+                for (i, v) in [(T_MEM, bw), (T_TENSOR, tc), (T_FP32, fp)] {
+                    if v > 0.0 {
+                        l.values[i] = v;
+                        l.measured[i] = true;
+                    }
+                }
+                if !samples.is_empty() {
+                    for (i, v) in [(T_CORE, core), (T_TEMP, temp as f64), (T_POWER, power)] {
+                        l.values[i] = v;
+                        l.measured[i] = true;
+                    }
+                }
+            });
+            if temp > max_temp {
+                if !watch.too_hot {
+                    say(&format!("  {temp} °C is over the {max_temp} °C limit: stopping this run"));
+                }
+                watch.too_hot = true;
+                halt.store(true, Ordering::Relaxed);
+            }
+            if stop_requested() || limit.is_some_and(|l| start.elapsed() > l) {
+                halt.store(true, Ordering::Relaxed);
+            }
+        }
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("the GPU thread crashed".into()))).collect()
+    });
+    (results, watch)
+}
+
+// ==========================================================================
+// Benchmark
+// ==========================================================================
+
+#[derive(Clone, Copy, Debug, Default)]
+struct BenchResult {
+    bandwidth_gbs: f64,
+    tensor_tflops: f64,
+    fp32_tflops: f64,
+    core_mhz: f64,
+    max_temp_c: u32,
+    power_w: f64,
+}
+
+fn run_bench(g: &Gpus, label: &str, max_temp: u32) -> Result<BenchResult, String> {
+    lab(|l| {
+        l.mode = LabMode::Bench;
+        l.title = format!("Benchmark: {label}");
+        l.lines = vec![
+            "Memory: device-to-device copies (HBM2 bandwidth)".into(),
+            "Tensor: FP16 matrix multiply on the tensor cores".into(),
+            "FP32: fused multiply-add on every core".into(),
+        ];
+        l.phase = None;
+        l.clock = None;
+        l.measured = [false; TUBE_COUNT];
+        l.values = [0.0; TUBE_COUNT];
+        l.limit[T_TEMP] = Some(max_temp as f64);
+    });
+    say(&format!("Benchmark ({label}) on {} card{}...", g.cards.len(), if g.cards.len() == 1 { "" } else { "s" }));
+    let (results, watch) = monitored(g, None, max_temp, crate::gpu::bench);
+    if stop_requested() {
+        return Err("stopped".into());
+    }
+    if watch.too_hot {
+        return Err(format!("the card reached {} °C (limit {max_temp} °C)", watch.max_temp_c));
+    }
+    let mut out = BenchResult { bandwidth_gbs: f64::MAX, tensor_tflops: f64::MAX, fp32_tflops: f64::MAX, ..Default::default() };
+    for (card, r) in g.cards.iter().zip(results) {
+        let r = r.map_err(|e| format!("{}: {e}", card.dev.bus_id))?;
+        say(&format!(
+            "  {}: memory {:.0} GB/s, tensor {:.1} TFLOPS, FP32 {:.2} TFLOPS",
+            card.dev.bus_id, r.bandwidth_gbs, r.tensor_tflops, r.fp32_tflops
+        ));
+        out.bandwidth_gbs = out.bandwidth_gbs.min(r.bandwidth_gbs);
+        out.tensor_tflops = out.tensor_tflops.min(r.tensor_tflops);
+        out.fp32_tflops = out.fp32_tflops.min(r.fp32_tflops);
+    }
+    let n = watch.samples.max(1) as f64;
+    out.core_mhz = watch.core_sum / n;
+    out.power_w = watch.power_sum / n;
+    out.max_temp_c = watch.max_temp_c;
+    lab(|l| {
+        l.values = [out.bandwidth_gbs, out.tensor_tflops, out.fp32_tflops, out.core_mhz, out.max_temp_c as f64, out.power_w];
+        l.measured = [true; TUBE_COUNT];
+    });
+    Ok(out)
+}
+
+fn bench_values(b: &BenchResult) -> [f64; TUBE_COUNT] {
+    [b.bandwidth_gbs, b.tensor_tflops, b.fp32_tflops, b.core_mhz, b.max_temp_c as f64, b.power_w]
+}
+
+fn ai_score(bw: f64, tensor: f64, bw0: f64, tensor0: f64) -> f64 {
+    if bw0 <= 0.0 || tensor0 <= 0.0 {
+        return 0.0;
+    }
+    100.0 * ((bw / bw0) * (tensor / tensor0)).sqrt()
+}
+
+fn pct(now: f64, before: f64) -> String {
+    if before <= 0.0 {
+        return String::new();
+    }
+    format!("{:+.0}%", (now / before - 1.0) * 100.0)
+}
+
+/// Before/after lines for the log, and a one-line summary for the banner.
+fn compare(before: &BenchResult, after: &BenchResult) -> (Vec<String>, String) {
+    let rows = [
+        ("Memory bandwidth", before.bandwidth_gbs, after.bandwidth_gbs, "GB/s", 0),
+        ("Tensor FP16", before.tensor_tflops, after.tensor_tflops, "TFLOPS", 1),
+        ("FP32", before.fp32_tflops, after.fp32_tflops, "TFLOPS", 2),
+        ("Core clock", before.core_mhz, after.core_mhz, "MHz", 0),
+        ("Power", before.power_w, after.power_w, "W", 0),
+    ];
+    let mut lines = vec!["Before / after:".to_string()];
+    for (name, b, a, unit, digits) in rows {
+        lines.push(format!("  {name:<17} {b:>8.digits$} -> {a:>8.digits$} {unit:<7}{}", pct(a, b)));
+    }
+    lines.push(format!("  {:<17} {:>8} -> {:>8} °C", "Hottest", before.max_temp_c, after.max_temp_c));
+    let score = ai_score(after.bandwidth_gbs, after.tensor_tflops, before.bandwidth_gbs, before.tensor_tflops);
+    lines.push(format!("  AI score {score:.0} (stock = 100)"));
+    let summary = format!(
+        "Memory {:.0} -> {:.0} GB/s ({}), tensor {} -> AI score {score:.0}.",
+        before.bandwidth_gbs,
+        after.bandwidth_gbs,
+        pct(after.bandwidth_gbs, before.bandwidth_gbs),
+        pct(after.tensor_tflops, before.tensor_tflops)
+    );
+    (lines, summary)
+}
+
+/// `RunV100 --bench <file>`: the stock benchmark only, written to a file.
+/// Changes nothing (no clocks, no power), so it runs without the helper.
+fn bench_cli(args: &[String]) -> i32 {
+    let path = args.first().cloned().unwrap_or_else(|| data_dir().join("bench.txt").display().to_string());
+    let text = match open_gpus().and_then(|g| {
+        let r = run_bench(&g, "now", 90)?;
+        Ok(format!(
+            "memory_gbs={:.1}\r\ntensor_tflops={:.2}\r\nfp32_tflops={:.3}\r\ncore_mhz={:.0}\r\nmax_temp_c={}\r\npower_w={:.1}\r\n",
+            r.bandwidth_gbs, r.tensor_tflops, r.fp32_tflops, r.core_mhz, r.max_temp_c, r.power_w
+        ))
+    }) {
+        Ok(text) => text,
+        Err(e) => format!("error={e}\r\n"),
+    };
+    let debug = ui().debug.clone();
+    let ok = !text.starts_with("error=");
+    let _ = std::fs::write(&path, format!("{text}\r\n{debug}"));
+    if ok {
+        0
+    } else {
+        2
+    }
+}
+
+// ==========================================================================
+// Optimizer
+// ==========================================================================
+
+struct WinRig<'a> {
+    g: &'a Gpus,
+    max_temp: u32,
+    /// The memory clock the cards are at now.
+    ndiv: u8,
+    power_w: u32,
+    core_mhz: u32,
+    trials: usize,
+    /// A restore failed: stop everything.
+    broken: Option<String>,
+}
+
+fn setting_text(s: &tune::Setting) -> String {
+    format!("memory {} MHz (NDIV {}), core {} MHz, {} W", mhz(s.ndiv as u32), s.ndiv, s.core_mhz, s.power_w)
+}
+
+fn phase_name(p: tune::Phase) -> &'static str {
+    match p {
+        tune::Phase::Baseline => "Stock",
+        tune::Phase::Memory => "Memory",
+        tune::Phase::Core => "Core",
+        tune::Phase::Power => "Power",
+        tune::Phase::Soak => "Soak",
+    }
+}
+
+impl WinRig<'_> {
+    /// Puts the setting on every card. Err is the verdict to report.
+    fn apply(&mut self, s: tune::Setting) -> Result<(), (tune::Verdict, String)> {
+        use tune::Verdict;
+        if s.power_w != self.power_w {
+            for c in &self.g.cards {
+                self.g.nvml.set_power(c.nvml, s.power_w).map_err(|e| (Verdict::Unstable, e))?;
+            }
+            self.power_w = s.power_w;
+            lab(|l| l.limit[T_POWER] = Some(s.power_w as f64));
+        }
+        if s.core_mhz != self.core_mhz {
+            for c in &self.g.cards {
+                self.g.nvml.set_core(c.nvml, s.core_mhz).map_err(|e| (Verdict::Unstable, e))?;
+            }
+            self.core_mhz = s.core_mhz;
+        }
+        if s.ndiv != self.ndiv {
+            // never jump straight from one raised clock to another lower one
+            if s.ndiv < self.ndiv && self.ndiv != STOCK_NDIV {
+                self.restore_memory()?;
+            }
+            if s.ndiv != STOCK_NDIV {
+                let (code, out) = run_cli(&apply_args(s.ndiv as u32), false);
+                match code {
+                    0 => self.ndiv = s.ndiv,
+                    2 | 3 => {
+                        let last = out.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+                        return Err((Verdict::Errors, format!("the memory clock did not take ({last})")));
+                    }
+                    _ => {
+                        self.ndiv = 0; // unknown
+                        self.restore_memory()?;
+                        return Err((Verdict::Errors, format!("the memory clock change ended badly (exit {code})")));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_memory(&mut self) -> Result<(), (tune::Verdict, String)> {
+        if restore_with_retries(&mut |line| dbg(line)) == 0 {
+            self.ndiv = STOCK_NDIV;
+            Ok(())
+        } else {
+            let why = "restoring the stock memory clock failed".to_string();
+            self.broken = Some(why.clone());
+            STOP.store(true, Ordering::Relaxed);
+            Err((tune::Verdict::Stopped, why))
+        }
+    }
+
+    /// Back to stock: memory, core application clocks and power.
+    fn reset(&mut self, power_default: u32) -> Result<(), String> {
+        for c in &self.g.cards {
+            if let Err(e) = self.g.nvml.reset_core(c.nvml) {
+                say(&format!("  {}: {e}", c.dev.bus_id));
+            }
+            if let Err(e) = self.g.nvml.set_power(c.nvml, power_default) {
+                say(&format!("  {}: {e}", c.dev.bus_id));
+            }
+        }
+        if self.ndiv != STOCK_NDIV {
+            self.restore_memory().map_err(|(_, e)| e)?;
+        }
+        Ok(())
+    }
+
+    /// Lets a hot card cool a little so one trial does not inherit the last one's heat.
+    fn cool_down(&self) {
+        let target = self.max_temp.saturating_sub(8);
+        let until = Instant::now() + Duration::from_secs(90);
+        loop {
+            let temp = self.g.cards.iter().filter_map(|c| self.g.nvml.sample(c.nvml)).map(|s| s.temp_c).max().unwrap_or(0);
+            lab(|l| {
+                l.values[T_TEMP] = temp as f64;
+                for i in [T_MEM, T_TENSOR] {
+                    l.values[i] = 0.0;
+                }
+            });
+            if temp <= target || Instant::now() > until || stop_requested() {
+                return;
+            }
+            lab(|l| l.lines = vec![format!("Cooling to {target} °C before the next step ({temp} °C now)")]);
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+}
+
+impl tune::Rig for WinRig<'_> {
+    fn trial(&mut self, s: tune::Setting, phase: tune::Phase) -> tune::Trial {
+        use tune::Verdict;
+        let mut t = tune::Trial {
+            setting: s,
+            verdict: Verdict::Stopped,
+            bandwidth_gbs: 0.0,
+            tensor_tflops: 0.0,
+            max_temp_c: 0,
+            avg_power_w: 0.0,
+            avg_core_mhz: 0.0,
+        };
+        if stop_requested() {
+            return t;
+        }
+        self.trials += 1;
+        say(&format!("Trial {} ({}): {}", self.trials, phase_name(phase), setting_text(&s)));
+        self.cool_down();
+        let seconds = if phase == tune::Phase::Soak { SOAK_S } else { TRIAL_S };
+        lab(|l| {
+            l.title = format!("Optimizing: trial {}", self.trials);
+            l.phase = Some(phase);
+            l.lines = vec![
+                format!("Memory {} MHz  ·  NDIV {}", mhz(s.ndiv as u32), s.ndiv),
+                format!("Core {} MHz  ·  power limit {} W", s.core_mhz, s.power_w),
+                if phase == tune::Phase::Soak {
+                    format!("Soak: the winner runs {SOAK_S} s to prove it holds")
+                } else {
+                    format!("AI load: copies + tensor math, checked, {seconds} s")
+                },
+            ];
+            l.clock = None;
+        });
+        if let Err((verdict, why)) = self.apply(s) {
+            say(&format!("  -> {why}"));
+            t.verdict = verdict;
+            return t;
+        }
+        let ecc_before: Vec<_> = self.g.cards.iter().map(|c| self.g.nvml.ecc(c.nvml)).collect();
+        lab(|l| l.clock = Some((Instant::now(), Duration::from_secs(seconds))));
+        let (results, watch) = monitored(self.g, Some(Duration::from_secs(seconds)), self.max_temp, crate::gpu::load);
+        lab(|l| l.clock = None);
+
+        let n = watch.samples.max(1) as f64;
+        t.max_temp_c = watch.max_temp_c;
+        t.avg_power_w = watch.power_sum / n;
+        t.avg_core_mhz = watch.core_sum / n;
+        t.bandwidth_gbs = f64::MAX;
+        t.tensor_tflops = f64::MAX;
+        let mut problem = None;
+        for (card, r) in self.g.cards.iter().zip(&results) {
+            match r {
+                Ok(r) => {
+                    t.bandwidth_gbs = t.bandwidth_gbs.min(r.bandwidth_gbs);
+                    t.tensor_tflops = t.tensor_tflops.min(r.tensor_tflops);
+                    if !r.verified && problem.is_none() {
+                        problem = Some((Verdict::Errors, format!("{}: {}", card.dev.bus_id, r.problem)));
+                    }
+                }
+                Err(e) => {
+                    if problem.is_none() {
+                        problem = Some((Verdict::Unstable, format!("{}: {e}", card.dev.bus_id)));
+                    }
+                }
+            }
+        }
+        if t.bandwidth_gbs == f64::MAX {
+            t.bandwidth_gbs = 0.0;
+            t.tensor_tflops = 0.0;
+        }
+        for (card, before) in self.g.cards.iter().zip(&ecc_before) {
+            if let (Some((c0, _, _)), Some((c1, u1, p1))) = (before, self.g.nvml.ecc(card.nvml)) {
+                if (c1 > *c0 || u1 > 0 || p1) && problem.is_none() {
+                    problem = Some((Verdict::Errors, format!("{}: ECC corrected {c0} -> {c1}, uncorrected {u1}", card.dev.bus_id)));
+                }
+            }
+        }
+        t.verdict = if stop_requested() {
+            Verdict::Stopped
+        } else if watch.too_hot {
+            Verdict::TooHot
+        } else if let Some((verdict, why)) = problem {
+            say(&format!("  -> {why}"));
+            verdict
+        } else {
+            Verdict::Pass
+        };
+        t
+    }
+}
+
+const STOCK_NDIV: u8 = 65;
+
+/// Runs the search, then puts every card back to stock. Returns the best
+/// setting found (None: keep the current config).
+fn run_optimizer(g: &Gpus, max_temp: u32) -> Result<Option<(tune::Trial, tune::Setting, f64)>, String> {
+    let (power_min, power_max, power_default, _) =
+        g.nvml.power_limits(g.cards[0].nvml).ok_or("NVML cannot read the power limits")?;
+    let (core_default, supported) = g.nvml.core_clocks(g.cards[0].nvml).ok_or("NVML cannot read the supported core clocks")?;
+    let limits = tune::Limits {
+        ndivs: tune::Limits::NDIV_LADDER.to_vec(),
+        cores: tune::core_ladder(&supported, core_default, 6),
+        power_default_w: power_default,
+        power_min_w: power_min,
+        power_max_w: power_max,
+    };
+    say(&format!(
+        "Optimizer: max {max_temp} °C. Memory NDIV {:?}, core {:?} MHz, power {power_min}..{power_max} W (default {power_default} W)",
+        limits.ndivs, limits.cores
+    ));
+    lab(|l| {
+        l.mode = LabMode::Optimize;
+        l.history.clear();
+        l.before = [None; TUBE_COUNT];
+        l.limit[T_TEMP] = Some(max_temp as f64);
+        l.limit[T_POWER] = Some(power_default as f64);
+        l.full[T_POWER] = (power_max as f64).max(TUBE_FULL[T_POWER]);
+        l.score_label = "best, % of stock".into();
+    });
+    let mut rig = WinRig { g, max_temp, ndiv: STOCK_NDIV, power_w: power_default, core_mhz: core_default, trials: 0, broken: None };
+    let mut best_score = 0.0f64;
+    let mut report = |t: &tune::Trial, phase: tune::Phase, base: &tune::Trial| {
+        let score = tune::score(t, base);
+        let pass = t.verdict == tune::Verdict::Pass;
+        if pass {
+            best_score = best_score.max(score);
+        }
+        say(&format!(
+            "  -> {:?}: {:.0} GB/s, {:.1} TFLOPS, {} °C, {:.0} W, {:.0} MHz, score {score:.0}",
+            t.verdict, t.bandwidth_gbs, t.tensor_tflops, t.max_temp_c, t.avg_power_w, t.avg_core_mhz
+        ));
+        let new_best = pass && score >= best_score;
+        lab(|l| {
+            l.history.push((score, t.verdict, new_best));
+            if phase == tune::Phase::Baseline && pass {
+                l.before = [Some(t.bandwidth_gbs), Some(t.tensor_tflops), None, Some(t.avg_core_mhz), Some(t.max_temp_c as f64), Some(t.avg_power_w)];
+            }
+            l.score = Some(best_score);
+        });
+    };
+    let result = tune::optimize(&mut rig, &limits, &mut report);
+    say("Optimizer: putting stock clocks and power back...");
+    let reset = rig.reset(power_default);
+    if let Some(why) = rig.broken.take() {
+        return Err(why);
+    }
+    reset?;
+    match result {
+        Err(base) => Err(format!("stock settings did not pass ({:?}), so nothing can be tuned", base.verdict)),
+        Ok(out) if out.stopped => {
+            say("Optimizer stopped. Your saved settings are unchanged.");
+            Ok(None)
+        }
+        Ok(out) => {
+            let score = tune::score(&out.best, &out.baseline);
+            say(&format!(
+                "Best: {} -> AI score {score:.0} (stock = 100), hottest {} °C, {} trials",
+                setting_text(&out.best.setting),
+                out.best.max_temp_c,
+                out.trials.len()
+            ));
+            lab(|l| {
+                l.score = Some(score);
+                l.before = [Some(out.baseline.bandwidth_gbs), Some(out.baseline.tensor_tflops), None,
+                    Some(out.baseline.avg_core_mhz), Some(out.baseline.max_temp_c as f64), Some(out.baseline.avg_power_w)];
+                l.values = [out.best.bandwidth_gbs, out.best.tensor_tflops, l.values[T_FP32], out.best.avg_core_mhz,
+                    out.best.max_temp_c as f64, out.best.avg_power_w];
+            });
+            Ok(Some((out.best, limits.stock(), score)))
+        }
+    }
+}
+
+/// Puts NVIDIA's own knobs back to default on every V100: application
+/// clocks and power limit. Used after a failure or a restore.
+fn reset_board_knobs() {
+    let Ok(nvml) = crate::gpu::Nvml::load() else { return };
+    for id in find_v100s() {
+        let Ok(h) = nvml.handle(&id) else { continue };
+        let _ = nvml.reset_core(h);
+        if let Some((_, _, def, cur)) = nvml.power_limits(h) {
+            if cur != def {
+                match nvml.set_power(h, def) {
+                    Ok(()) => say(&format!("{id}: power limit back to {def} W")),
+                    Err(e) => say(&format!("{id}: {e}")),
+                }
+            }
+        }
+    }
+}
+
+/// Sets the saved power limit on every V100 (daily runs).
+fn apply_power(watts: u32, ids: &[String]) {
+    let nvml = match crate::gpu::Nvml::load() {
+        Ok(n) => n,
+        Err(e) => {
+            say(&format!("power limit not set: {e}"));
+            return;
+        }
+    };
+    for id in ids {
+        match nvml.handle(id).and_then(|h| nvml.set_power(h, watts)) {
+            Ok(()) => say(&format!("{id}: power limit {watts} W")),
+            Err(e) => say(&format!("{id}: power limit not set (continuing): {e}")),
+        }
+    }
+}
+
+// ==========================================================================
+// Window: controls, timers, drawing
+// ==========================================================================
+
+const ID_BENCH: i32 = 31;
+const ID_OPT: i32 = 32;
+const ID_TEMP: i32 = 33;
+const ID_START: i32 = 34;
+const ID_STOP: i32 = 35;
+const TIMER_ANIM: usize = 1;
+const TIMER_COUNT: usize = 2;
+const EN_SETFOCUS: u32 = 0x0100;
+const EN_CHANGE: u32 = 0x0300;
+const ES_NUMBER_: u32 = 0x2000;
+const ES_CENTER_: u32 = 0x0001;
+
+// Right column, at 96 dpi.
+const LW: i32 = 660;
+const RX: i32 = 680;
+const RR: i32 = CW - 20;
+const OPT_Y: i32 = 198;
+const TUBE_TOP: i32 = 364;
+const TUBE_BOTTOM: i32 = 548;
+const SCORE_Y: i32 = 596;
+
+/// `make(class, text, style, x, y, w, h, id, font)` from create_children.
+type MakeChild<'a> = &'a dyn Fn(&str, &str, u32, i32, i32, i32, i32, i32, usize) -> HWND;
+
+fn create_lab_controls(make: MakeChild, g: &Gdi) {
+    let button = BS_OWNERDRAW | WS_TABSTOP;
+    make("BUTTON", "Benchmark before and after", button, RX, OPT_Y, RR - RX, 32, ID_BENCH, g.body);
+    make("BUTTON", "Optimize for AI (finds the fastest safe settings)", button, RX, OPT_Y + 38, RR - RX, 32, ID_OPT, g.body);
+    let edit = make("EDIT", "83", WS_TABSTOP | ES_NUMBER_ | ES_CENTER_, RR - 96, OPT_Y + 85, 44, 22, ID_TEMP, g.bold);
+    unsafe { SendMessageW(edit, EM_SETLIMITTEXT, 2, 0) };
+    make("BUTTON", "Start", button, RX, OPT_Y + 120, RR - RX, 36, ID_START, g.bold);
+    make("BUTTON", "Stop", button, RX, BUTTON_Y, 120, 34, ID_STOP, g.bold);
+}
+
+fn lab_rect() -> RECT {
+    rect(RX - 6, HEADER_H + 2, CW, BUTTON_Y - 6)
+}
+
+/// Shows or hides the lab's controls to match the state.
+fn apply_lab_update(hwnd: HWND) {
+    let (mode, sync, temp) = {
+        let mut u = ui();
+        let sync = std::mem::take(&mut u.lab.sync_temp);
+        (u.lab.mode, sync, u.lab.max_temp)
+    };
+    let options = mode == LabMode::Options;
+    unsafe {
+        for id in [ID_BENCH, ID_OPT, ID_TEMP, ID_START] {
+            ShowWindow(child(id), if options { SW_SHOW } else { SW_HIDE });
+        }
+        let running = matches!(mode, LabMode::Bench | LabMode::Optimize);
+        ShowWindow(child(ID_STOP), if running { SW_SHOW } else { SW_HIDE });
+        EnableWindow(child(ID_STOP), (!stop_requested()) as i32);
+        if sync {
+            let t = wide(&temp.to_string());
+            SetWindowTextW(child(ID_TEMP), t.as_ptr());
+        }
+        for id in [ID_BENCH, ID_OPT, ID_START, ID_STOP] {
+            InvalidateRect(child(id), std::ptr::null(), 0);
+        }
+        let r = lab_rect();
+        InvalidateRect(hwnd, &r, 0);
+    }
+}
+
+fn read_temp_edit() -> u32 {
+    let mut buf = [0u16; 8];
+    let n = unsafe { GetWindowTextW(child(ID_TEMP), buf.as_mut_ptr(), buf.len() as i32) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize]).trim().parse().unwrap_or(DEFAULT_MAX_TEMP)
+}
+
+/// WM_COMMAND for the lab's controls. True if handled.
+fn lab_command(hwnd: HWND, id: i32, code: u32) -> bool {
+    match id {
+        ID_BENCH | ID_OPT => {
+            lab(|l| {
+                if id == ID_BENCH {
+                    l.bench = !l.bench;
+                } else {
+                    l.optimize = !l.optimize;
+                }
+                l.countdown = -1;
+            });
+            true
+        }
+        ID_TEMP => {
+            if code == EN_SETFOCUS || code == EN_CHANGE {
+                let touched = ui().lab.countdown >= 0 && code == EN_SETFOCUS;
+                if touched {
+                    lab(|l| l.countdown = -1);
+                }
+            }
+            true
+        }
+        ID_START => {
+            start_lab(hwnd);
+            true
+        }
+        ID_STOP => {
+            STOP.store(true, Ordering::Relaxed);
+            say("Stop pressed: finishing the current step safely...");
+            lab(|l| l.title = "Stopping...".into());
+            true
+        }
+        _ => false,
+    }
+}
+
+fn start_lab(hwnd: HWND) {
+    let typed = read_temp_edit();
+    let max_temp = typed.clamp(MIN_TEMP, MAX_TEMP);
+    if max_temp != typed {
+        say(&format!("Max temperature {typed} °C is outside {MIN_TEMP}..{MAX_TEMP} °C; using {max_temp} °C"));
+    }
+    unsafe { KillTimer(hwnd, TIMER_COUNT) };
+    lab(|l| {
+        if l.started {
+            return;
+        }
+        l.max_temp = max_temp;
+        l.started = true;
+        l.limit[T_TEMP] = Some(max_temp as f64);
+        l.mode = LabMode::Off;
+        l.note = match (l.bench, l.optimize) {
+            (false, false) => "Benchmark and optimizer are off for this run.".into(),
+            (true, false) => "Benchmark before and after: waiting for the setup steps.".into(),
+            (false, true) => format!("Optimizer (max {max_temp} °C): waiting for the setup steps."),
+            (true, true) => format!("Benchmark and optimizer (max {max_temp} °C): waiting for the setup steps."),
+        };
+    });
+    let line = {
+        let u = ui();
+        format!("options: benchmark {}, optimize {}, max {} °C", u.lab.bench, u.lab.optimize, u.lab.max_temp)
+    };
+    dbg(&line);
+}
+
+/// Timers: the start countdown (1 s) and the tube animation (33 ms).
+fn lab_timer(hwnd: HWND, id: usize) {
+    if id == TIMER_COUNT {
+        let go = {
+            let mut u = ui();
+            if u.lab.mode != LabMode::Options || u.lab.started {
+                true
+            } else if u.lab.countdown > 0 {
+                u.lab.countdown -= 1;
+                u.lab.countdown == 0
+            } else {
+                false
+            }
+        };
+        if go {
+            if ui().lab.mode == LabMode::Options {
+                start_lab(hwnd);
+            }
+            unsafe { KillTimer(hwnd, TIMER_COUNT) };
+        }
+        unsafe { InvalidateRect(child(ID_START), std::ptr::null(), 0) };
+        return;
+    }
+    let (targets, full, live) = {
+        let u = ui();
+        (u.lab.values, u.lab.full, matches!(u.lab.mode, LabMode::Bench | LabMode::Optimize))
+    };
+    let mut a = anim();
+    let mut moving = live;
+    for i in 0..TUBE_COUNT {
+        let d = targets[i] - a.shown[i];
+        if d.abs() > full[i] * 0.0005 {
+            a.shown[i] += d * 0.12;
+            moving = true;
+        } else {
+            a.shown[i] = targets[i];
+        }
+    }
+    if moving {
+        a.t += 0.033;
+        drop(a);
+        let r = lab_rect();
+        unsafe { InvalidateRect(hwnd, &r, 0) };
+    }
+}
+
+/// Owner-drawn lab buttons. False if `id` is not one of them.
+fn draw_lab_button(item: &DRAWITEMSTRUCT, g: &Gdi) -> bool {
+    let id = item.CtlID as i32;
+    let (hdc, r) = (item.hDC, item.rcItem);
+    let down = item.itemState & ODS_SELECTED != 0;
+    match id {
+        ID_BENCH | ID_OPT => {
+            let on = {
+                let u = ui();
+                if id == ID_BENCH { u.lab.bench } else { u.lab.optimize }
+            };
+            fill(hdc, r, rgb(BG));
+            let h = r.bottom - r.top;
+            let (tw, th) = (s(40), s(22));
+            let track = RECT { left: r.left + s(2), top: r.top + (h - th) / 2, right: r.left + s(2) + tw, bottom: r.top + (h + th) / 2 };
+            let (face, edge) = if on { (GOLD, GOLD) } else { ((44, 49, 58), (70, 76, 88)) };
+            rounded(hdc, track, th, rgb(face), rgb(edge));
+            let d = th - s(6);
+            let kx = if on { track.right - s(3) - d } else { track.left + s(3) };
+            let knob = RECT { left: kx, top: track.top + s(3), right: kx + d, bottom: track.top + s(3) + d };
+            let knob_c = if on { (24, 20, 14) } else { MUTED };
+            rounded(hdc, knob, d, rgb(knob_c), rgb(knob_c));
+            let mut buf = [0u16; 96];
+            let n = unsafe { GetWindowTextW(item.hwndItem, buf.as_mut_ptr(), buf.len() as i32) };
+            let label = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+            let tr = RECT { left: track.right + s(12), top: r.top, right: r.right, bottom: r.bottom };
+            text(hdc, &label, tr, if on { g.bold } else { g.body }, rgb(if on { TEXT } else { MUTED }),
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+            true
+        }
+        ID_START => {
+            let (n, any) = {
+                let u = ui();
+                (u.lab.countdown, u.lab.bench || u.lab.optimize)
+            };
+            let label = match (n > 0, any) {
+                (true, _) => format!("Start  ·  {n}"),
+                (false, true) => "Start".to_string(),
+                (false, false) => "Start (setup only)".to_string(),
+            };
+            fill(hdc, r, rgb(BG));
+            rounded(hdc, r, s(10), rgb(if down { (170, 140, 86) } else { GOLD }), rgb(GOLD));
+            if n > 0 {
+                // countdown drains from the right
+                let w = (r.right - r.left) * (COUNTDOWN_S - n) / COUNTDOWN_S;
+                let shade = RECT { left: r.right - w.max(0), top: r.top + s(1), right: r.right - s(1), bottom: r.bottom - s(1) };
+                if w > s(10) {
+                    rounded(hdc, shade, s(10), rgb((176, 146, 90)), rgb((176, 146, 90)));
+                }
+            }
+            text(hdc, &label, r, g.bold, rgb((20, 18, 14)), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            true
+        }
+        ID_STOP => {
+            let disabled = item.itemState & ODS_DISABLED != 0;
+            fill(hdc, r, rgb(BG));
+            let (face, ink) = if disabled {
+                (BUTTON, DIM)
+            } else {
+                (if down { (92, 38, 36) } else { (70, 30, 30) }, (255, 190, 186))
+            };
+            rounded(hdc, r, s(10), rgb(face), rgb(if disabled { BUTTON } else { RED }));
+            let label = if disabled { "Stopping" } else { "Stop" };
+            text(hdc, label, r, g.bold, rgb(ink), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn tube_color(i: usize, value: f64, limit: Option<f64>) -> (u8, u8, u8) {
+    match i {
+        T_MEM => GOLD,
+        T_TENSOR => TEAL,
+        T_FP32 => BLUE,
+        T_CORE => VIOLET,
+        T_TEMP => {
+            let max = limit.unwrap_or(83.0);
+            if value >= max - 3.0 {
+                RED
+            } else if value >= max - 12.0 {
+                AMBER
+            } else {
+                GREEN
+            }
+        }
+        _ => (232, 128, 64),
+    }
+}
+
+fn shade(c: (u8, u8, u8), k: f64) -> (u8, u8, u8) {
+    let f = |x: u8| (x as f64 * k).clamp(0.0, 255.0) as u8;
+    (f(c.0), f(c.1), f(c.2))
+}
+
+fn value_text(i: usize, v: f64) -> String {
+    match i {
+        T_TENSOR => format!("{v:.1}"),
+        T_FP32 => format!("{v:.2}"),
+        _ => format!("{v:.0}"),
+    }
+}
+
+/// One glass tube with its liquid, bubbles, markers and number.
+#[allow(clippy::too_many_arguments)]
+fn draw_tube(hdc: HDC, g: &Gdi, i: usize, area: RECT, value: f64, measured: bool, l: &Lab, t: f64, live: bool) {
+    let w = area.right - area.left;
+    let full = l.full[i].max(1.0);
+    rounded(hdc, area, w, rgb((20, 23, 28)), rgb((66, 72, 84)));
+    let inner = RECT { left: area.left + s(3), top: area.top + s(3), right: area.right - s(3), bottom: area.bottom - s(3) };
+    let ih = inner.bottom - inner.top;
+    let iw = inner.right - inner.left;
+    let frac = (value / full).clamp(0.0, 1.0);
+    let level = inner.bottom - (ih as f64 * frac) as i32;
+    let base = tube_color(i, value, l.limit[i]);
+    unsafe {
+        let rgn = CreateRoundRectRgn(inner.left, inner.top, inner.right + 1, inner.bottom + 1, iw, iw);
+        SelectClipRgn(hdc, rgn);
+        if frac > 0.002 {
+            for x in inner.left..inner.right {
+                let u = (x - inner.left) as f64 / iw.max(1) as f64;
+                // a cylinder: dark edges, a bright band left of centre
+                let k = 0.55 + 0.45 * (std::f64::consts::PI * u).sin() + 0.25 * (-((u - 0.32) * 9.0).powi(2)).exp();
+                let wave = if live { ((t * 3.0 + x as f64 * 0.35 + i as f64).sin() * s(2) as f64) as i32 } else { 0 };
+                let top = (level + wave).max(inner.top);
+                fill(hdc, RECT { left: x, top, right: x + 1, bottom: inner.bottom }, rgb(shade(base, k)));
+                fill(hdc, RECT { left: x, top, right: x + 1, bottom: top + s(2) }, rgb(shade(base, 1.45)));
+            }
+            let height = inner.bottom - level;
+            if live && height > s(16) {
+                let bubble = rgb(shade(base, 1.6));
+                for k in 0..6 {
+                    let speed = (14 + k * 9) as f64 * s(1) as f64;
+                    let travel = (t * speed + (k * 53) as f64) % height as f64;
+                    let y = inner.bottom - s(4) - travel as i32;
+                    let x = inner.left + s(3) + ((k * 11 + i * 7) as i32 * s(1)) % (iw - s(8)).max(1);
+                    let d = s(2) + (k as i32 % 3);
+                    if y > level + s(3) {
+                        let b = CreateSolidBrush(bubble);
+                        let p = CreatePen(PS_SOLID, 1, bubble);
+                        let (ob, op) = (SelectObject(hdc, b), SelectObject(hdc, p));
+                        Ellipse(hdc, x, y, x + d, y + d);
+                        SelectObject(hdc, ob);
+                        SelectObject(hdc, op);
+                        DeleteObject(b);
+                        DeleteObject(p);
+                    }
+                }
+            }
+        }
+        SelectClipRgn(hdc, std::ptr::null_mut());
+        DeleteObject(rgn);
+    }
+    // glass highlight
+    let hx = area.left + w * 22 / 100;
+    fill(hdc, RECT { left: hx, top: area.top + w / 2, right: hx + s(2), bottom: area.bottom - w / 2 }, rgb((88, 96, 110)));
+
+    let y_of = |v: f64| inner.bottom - (ih as f64 * (v / full).clamp(0.0, 1.0)) as i32;
+    if let Some(limit) = l.limit[i].filter(|_| i == T_TEMP || i == T_POWER) {
+        let y = y_of(limit);
+        let c = if i == T_TEMP { RED } else { AMBER };
+        let mut x = area.left - s(5);
+        while x < area.right + s(5) {
+            fill(hdc, RECT { left: x, top: y, right: x + s(4), bottom: y + s(2) }, rgb(c));
+            x += s(7);
+        }
+    }
+    if let Some(before) = l.before[i] {
+        let y = y_of(before);
+        fill(hdc, RECT { left: area.left - s(6), top: y - s(1), right: area.right + s(6), bottom: y + s(1) }, rgb(TEXT));
+        fill(hdc, RECT { left: area.left - s(6), top: y - s(3), right: area.left - s(4), bottom: y + s(3) }, rgb(TEXT));
+    }
+
+    // the number, in the tube just under the surface
+    let label = if measured { value_text(i, value) } else { "—".to_string() };
+    let ty = (level + s(4)).clamp(inner.top + s(6), inner.bottom - s(22));
+    let tr = RECT { left: area.left - s(8), top: ty, right: area.right + s(8), bottom: ty + s(18) };
+    let shadow = RECT { left: tr.left + 1, top: tr.top + 1, right: tr.right + 1, bottom: tr.bottom + 1 };
+    text(hdc, &label, shadow, g.small, rgb((6, 7, 9)), DT_CENTER | DT_SINGLELINE);
+    text(hdc, &label, tr, g.small, rgb(TEXT), DT_CENTER | DT_SINGLELINE);
+}
+
+fn paint_lab(hdc: HDC, g: &Gdi, u: &Ui) {
+    let l = &u.lab;
+    let (shown, t) = {
+        let a = anim();
+        (a.shown, a.t)
+    };
+    rounded(hdc, rect(RX - 6, HEADER_H + 10, RR + 6, BUTTON_Y - 10), s(14), rgb(PANEL), rgb((40, 44, 52)));
+    text(hdc, "PERFORMANCE LAB", rect(RX + 6, HEADER_H + 20, RR, HEADER_H + 40), g.bold, rgb(GOLD), DT_SINGLELINE | DT_LEFT);
+    let title = match l.mode {
+        LabMode::Options => "Choose, then Start".to_string(),
+        _ if l.title.is_empty() => String::new(),
+        _ => l.title.clone(),
+    };
+    text(hdc, &title, rect(RX + 6, HEADER_H + 40, RR, HEADER_H + 60), g.body, rgb(TEXT), DT_SINGLELINE | DT_LEFT | DT_END_ELLIPSIS);
+
+    let live = matches!(l.mode, LabMode::Bench | LabMode::Optimize);
+    match l.mode {
+        LabMode::Options => {
+            // the max temperature row (the edit box is a child window)
+            let y = OPT_Y + 80;
+            text(hdc, "Max GPU temperature", rect(RX + 54, y, RR - 100, y + 32), g.body,
+                rgb(if l.optimize { TEXT } else { MUTED }), DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+            rounded(hdc, rect(RR - 100, y + 1, RR - 48, y + 31), s(8), rgb(LOG_BG), rgb((70, 76, 88)));
+            text(hdc, "°C", rect(RR - 44, y, RR, y + 32), g.body, rgb(MUTED), DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+            text(hdc, "Off by default. The optimizer starts at stock and steps up; heat or one error ends a step.",
+                rect(RX + 6, OPT_Y + 162, RR, OPT_Y + 200), g.tiny, rgb(MUTED), DT_LEFT | DT_WORDBREAK);
+        }
+        _ => {
+            let mut y = OPT_Y - 4;
+            if l.mode == LabMode::Optimize || l.phase.is_some() {
+                // phase pills
+                let phases = [tune::Phase::Baseline, tune::Phase::Memory, tune::Phase::Core, tune::Phase::Power, tune::Phase::Soak];
+                let pw = (RR - RX - 4 * 6) / 5;
+                let current = phases.iter().position(|p| Some(*p) == l.phase);
+                for (k, p) in phases.iter().enumerate() {
+                    let x = RX + k as i32 * (pw + 6);
+                    let r = rect(x, y, x + pw, y + 24);
+                    let (face, ink) = match current {
+                        Some(c) if c == k => (GOLD, (20, 18, 14)),
+                        Some(c) if k < c => ((52, 58, 46), (186, 200, 160)),
+                        _ => ((34, 38, 46), MUTED),
+                    };
+                    rounded(hdc, r, s(12), rgb(face), rgb(face));
+                    text(hdc, phase_name(*p), r, g.tiny, rgb(ink), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                }
+                y += 34;
+            }
+            let lines: Vec<&str> = if l.lines.is_empty() || l.mode == LabMode::Off { vec![l.note.as_str()] } else { l.lines.iter().map(String::as_str).collect() };
+            for line in lines.iter().take(4) {
+                text(hdc, line, rect(RX + 6, y, RR, y + 40), g.body, rgb(MUTED), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+                y += if line.len() > 52 { 38 } else { 21 };
+            }
+            if let Some((start, len)) = l.clock {
+                let done = (start.elapsed().as_secs_f64() / len.as_secs_f64()).clamp(0.0, 1.0);
+                let track = rect(RX + 6, TUBE_TOP - 28, RR - 60, TUBE_TOP - 22);
+                rounded(hdc, track, s(6), rgb((38, 42, 50)), rgb((38, 42, 50)));
+                let w = ((track.right - track.left) as f64 * done) as i32;
+                if w > s(6) {
+                    rounded(hdc, RECT { right: track.left + w, ..track }, s(6), rgb(GOLD), rgb(GOLD));
+                }
+                let left = len.as_secs().saturating_sub(start.elapsed().as_secs());
+                text(hdc, &format!("{left} s"), rect(RR - 54, TUBE_TOP - 36, RR, TUBE_TOP - 14), g.tiny, rgb(MUTED), DT_SINGLELINE | DT_RIGHT);
+            }
+        }
+    }
+
+    // the tubes
+    let slot = (RR - RX) / TUBE_COUNT as i32;
+    let tw = 34;
+    for i in 0..TUBE_COUNT {
+        let x = RX + slot * i as i32 + (slot - tw) / 2;
+        let area = rect(x, TUBE_TOP, x + tw, TUBE_BOTTOM);
+        draw_tube(hdc, g, i, area, shown[i], l.measured[i], l, t, live);
+        let (name, unit) = TUBES[i];
+        let col = rect(RX + slot * i as i32 - 4, TUBE_BOTTOM + 6, RX + slot * (i as i32 + 1) + 4, TUBE_BOTTOM + 22);
+        text(hdc, name, col, g.bold, rgb(TEXT), DT_CENTER | DT_SINGLELINE);
+        let col = RECT { top: col.top + s(17), bottom: col.bottom + s(16), ..col };
+        text(hdc, unit, col, g.tiny, rgb(MUTED), DT_CENTER | DT_SINGLELINE);
+    }
+
+    // score and trial history
+    fill(hdc, rect(RX + 6, SCORE_Y - 10, RR - 6, SCORE_Y - 9), rgb((44, 48, 56)));
+    text(hdc, "AI SCORE", rect(RX + 6, SCORE_Y, RX + 130, SCORE_Y + 16), g.tiny, rgb(MUTED), DT_SINGLELINE | DT_LEFT);
+    let (score, color) = match l.score {
+        Some(v) => (format!("{v:.0}"), if v >= 100.5 { GREEN } else { TEXT }),
+        None => ("—".to_string(), DIM),
+    };
+    text(hdc, &score, rect(RX + 4, SCORE_Y + 12, RX + 130, SCORE_Y + 56), g.title, rgb(color), DT_SINGLELINE | DT_LEFT);
+    let label = if l.score_label.is_empty() { "stock = 100" } else { l.score_label.as_str() };
+    text(hdc, label, rect(RX + 6, SCORE_Y + 52, RX + 140, SCORE_Y + 68), g.tiny, rgb(MUTED), DT_SINGLELINE | DT_LEFT);
+
+    let chart = rect(RX + 140, SCORE_Y + 2, RR - 6, SCORE_Y + 66);
+    if l.history.is_empty() {
+        let hint = if l.mode == LabMode::Options { "Optimizer trials appear here" } else { "" };
+        text(hdc, hint, chart, g.tiny, rgb(DIM), DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+    } else {
+        let top = l.history.iter().map(|h| h.0).fold(110.0, f64::max);
+        let n = l.history.len().max(12) as i32;
+        let bw = ((chart.right - chart.left) / n).max(s(4));
+        for (k, (score, verdict, best)) in l.history.iter().enumerate() {
+            let x = chart.left + k as i32 * bw;
+            let hgt = ((chart.bottom - chart.top) as f64 * (score / top).clamp(0.05, 1.0)) as i32;
+            let c = match verdict {
+                tune::Verdict::Pass => GREEN,
+                tune::Verdict::TooHot => AMBER,
+                tune::Verdict::Errors | tune::Verdict::Unstable => RED,
+                tune::Verdict::Stopped => DIM,
+            };
+            let bar = RECT { left: x + 1, top: chart.bottom - hgt, right: x + bw - s(2), bottom: chart.bottom };
+            fill(hdc, bar, rgb(shade(c, 0.8)));
+            if *best {
+                fill(hdc, RECT { bottom: bar.top + s(3), ..bar }, rgb(GOLD));
+            }
+        }
+        // 100 = stock
+        let y = chart.bottom - ((chart.bottom - chart.top) as f64 * (100.0 / top)) as i32;
+        fill(hdc, RECT { left: chart.left, top: y, right: chart.right, bottom: y + 1 }, rgb(MUTED));
+    }
+}
+
+/// Preview states for the lab: "lab" (options), "bench", "optimize", "result".
+fn demo_lab(mode: &str, u: &mut Ui) {
+    let l = &mut u.lab;
+    let set = |l: &mut Lab, v: [f64; TUBE_COUNT]| {
+        l.values = v;
+        l.measured = [true; TUBE_COUNT];
+        anim().shown = v;
+    };
+    l.limit[T_TEMP] = Some(83.0);
+    l.limit[T_POWER] = Some(250.0);
+    match mode {
+        "bench" => {
+            l.mode = LabMode::Bench;
+            l.title = "Benchmark: before (stock)".into();
+            l.lines = vec![
+                "Memory: device-to-device copies (HBM2 bandwidth)".into(),
+                "Tensor: FP16 matrix multiply on the tensor cores".into(),
+                "FP32: fused multiply-add on every core".into(),
+            ];
+            set(l, [742.0, 91.3, 0.0, 1230.0, 61.0, 214.0]);
+            l.measured[T_FP32] = false;
+            anim().t = 1.3;
+        }
+        "optimize" => {
+            l.mode = LabMode::Optimize;
+            l.title = "Optimizing: trial 6".into();
+            l.phase = Some(tune::Phase::Core);
+            l.lines = vec![
+                "Memory 1053.0 MHz  ·  NDIV 78".into(),
+                "Core 1290 MHz  ·  power limit 250 W".into(),
+                "AI load: copies + tensor math, checked, 25 s".into(),
+            ];
+            l.clock = Some((Instant::now() - Duration::from_secs(11), Duration::from_secs(25)));
+            l.before = [Some(742.0), Some(91.3), None, Some(1230.0), Some(66.0), Some(221.0)];
+            set(l, [889.0, 95.8, 13.9, 1290.0, 76.0, 238.0]);
+            l.score = Some(111.0);
+            l.score_label = "best, % of stock".into();
+            use tune::Verdict::*;
+            l.history = vec![(100.0, Pass, true), (104.0, Pass, true), (107.5, Pass, true), (109.0, Pass, true),
+                (111.0, Pass, true), (0.0, Errors, false), (110.2, Pass, false)];
+            anim().t = 2.1;
+        }
+        "result" => {
+            l.mode = LabMode::Done;
+            l.title = "Done: AI score 114".into();
+            l.note = "Saved: memory 1053.0 MHz, core 1290 MHz, 250 W. Before/after is in the log.".into();
+            l.before = [Some(742.0), Some(91.3), Some(13.4), Some(1230.0), Some(66.0), Some(221.0)];
+            set(l, [889.0, 96.4, 14.1, 1290.0, 78.0, 243.0]);
+            l.score = Some(114.0);
+            l.score_label = "after vs before".into();
+        }
+        _ => {
+            l.mode = LabMode::Options;
+            l.bench = true;
+            l.countdown = 7;
+        }
+    }
+}

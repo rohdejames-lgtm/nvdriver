@@ -26,6 +26,7 @@ pub mod regs;
 pub mod run;
 pub mod sim;
 pub mod status;
+pub mod tune;
 #[cfg(windows)]
 pub mod winbar0;
 mod text;
