@@ -1592,10 +1592,23 @@ mod win {
                 GDI.get().map_or(0, |g| g.log_brush as LRESULT)
             }
             WM_DRAWITEM => {
+                // draw off screen, then copy in one go, as in WM_PAINT
                 let item = &*(lparam as *const DRAWITEMSTRUCT);
-                if !GDI.get().is_some_and(|g| draw_lab_button(item, g)) {
-                    draw_button(item);
+                let r = item.rcItem;
+                let (w, h) = (r.right - r.left, r.bottom - r.top);
+                let mem = CreateCompatibleDC(item.hDC);
+                let bmp = CreateCompatibleBitmap(item.hDC, w, h);
+                let old = SelectObject(mem, bmp);
+                let mut off = *item;
+                off.hDC = mem;
+                off.rcItem = RECT { left: 0, top: 0, right: w, bottom: h };
+                if !GDI.get().is_some_and(|g| draw_lab_button(&off, g)) {
+                    draw_button(&off);
                 }
+                BitBlt(item.hDC, r.left, r.top, w, h, mem, 0, 0, SRCCOPY);
+                SelectObject(mem, old);
+                DeleteObject(bmp);
+                DeleteDC(mem);
                 1
             }
             WM_COMMAND => {

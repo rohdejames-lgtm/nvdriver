@@ -951,7 +951,6 @@ fn draw_lab_button(item: &DRAWITEMSTRUCT, g: &Gdi) -> bool {
                 let y = r.bottom - s(6);
                 fill(hdc, RECT { left: r.left + s(12), top: y, right: r.left + s(12) + w, bottom: y + s(2) }, rgb((120, 98, 58)));
             }
-            unsafe { GdiFlush() };
             true
         }
         ID_STOP => {
