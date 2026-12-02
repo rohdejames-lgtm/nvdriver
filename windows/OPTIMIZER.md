@@ -1,0 +1,97 @@
+# RunV100 "Optimize for AI": design and comparison
+
+This is how the optimizer chooses settings for a Tesla V100, why it is built
+this way, and how it compares with the other ways people tune GPUs for AI
+(checked 2026-12-02). Hardware status is at the end: read it before relying
+on any of this.
+
+## What can be tuned on a V100
+
+| Knob | How | Notes |
+|---|---|---|
+| HBM2 memory clock | RunV100's helper driver reprograms the HBM PLL (13.5 MHz × NDIV) | NVIDIA locks this on V100: NVML lists one memory clock (877 MHz) and `nvidia-smi -lmc` is Ampere and newer only. RunV100 is the only Windows tool we found that changes it. |
+| Core clock | NVML application clocks, from NVIDIA's own list of supported clocks | No voltage or V/F-curve control on Tesla. Every listed clock is one NVIDIA validated. |
+| Power limit | NVML, between the card's min and max | V100 PCIe: 100–250 W (default 250, so it can only go down). |
+
+## The search
+
+1. **Stock first.** Every run starts by measuring stock. Nothing is raised before stock passes.
+2. **Too hot at stock?** If a passively cooled card with an aftermarket fan runs over the limit at stock, the power limit steps down 25 W at a time until it fits. The search then continues from there; it doesn't refuse. Scores stay relative to stock's own speed, so the cost of cooling shows up honestly.
+3. **Memory.** The HBM clock goes up the ladder (65 → 69 → 72 → 75 → 78 → 80 → 82). At the first failure, the gap above the last good step is walked one NDIV (13.5 MHz) at a time to find the exact edge.
+   - If the failure was an error (ECC, a wrong word, a PLL that would not hold), the result keeps one NDIV below the highest clock that passed.
+   - The starting point is each card's own stock: FHHL 60, most V100s 65, V100S 82. A V100S therefore skips this phase.
+4. **Core.** The application clock goes up NVIDIA's supported list (default to max, about 6 steps). Heat or errors end the walk.
+5. **Power.** If heat stopped the core walk, lower power limits are tried at the next clock, which often nets more speed. If not, and the card allows more than its default, higher limits are tried and kept only if they help.
+6. **Pick.** The fastest setting wins. But among settings within 1 point (about 1%) of it, the one with the least power wins, then the lowest memory clock, then the lowest core clock: the same speed for less heat and less stress.
+7. **Soak.** The pick runs 2 minutes (20 in Thorough mode). If it fails, the core and then the memory step down until a soak passes. A failed soak never raises power.
+
+### Score: what "fastest for AI" means
+
+`score = 100 × (bandwidth / stock)^w × (tensor / stock)^(1−w)`
+
+| Profile | w (bandwidth share) | Why |
+|---|---|---|
+| LLMs: chat and text generation | 0.75 | Generating each token reads every weight once. Decode is a memory-read stream, and published measurements show it barely moves with core clock. Prompt processing is the compute-bound remainder. |
+| Balanced | 0.50 | Both. |
+| Training and image generation | 0.25 | Large matrix multiplies on the tensor cores dominate. Memory still matters for activations and optimizer state. |
+
+A weighted geometric mean is unit-free: +10% on either axis counts in proportion to its weight. A setting that trades a little tensor speed (the HBM overclock takes some of the power budget) for a lot of bandwidth is judged correctly for the workload.
+
+### Each trial's workload and checks
+
+Each trial runs the same AI-shaped load on every V100 at once, in rounds:
+
+1. **Memory write.** A fresh pattern goes over **80% of the free GPU memory**: every stack, bank and partition, not one small buffer. Each round uses a new pattern, and every other round inverts it, so every bit is written both ways.
+2. **Memory read and check.** All of it is read back and every word is checked on the GPU. This read pass is also the bandwidth number, because LLM decode is exactly this: a read stream over the weights.
+3. **Tensor work.** FP16 WMMA matrix work, where every result has an exact expected value, is checked.
+
+A trial fails on any of:
+
+- **Wrong data:** one wrong memory word, or one wrong tensor result. This can fail a trial even when ECC stays quiet.
+- **ECC:** any new corrected or uncorrected ECC error, or a page retirement pending.
+- **PLL back-off:** an HBM PLL not at the set clock, or a memory partition that lost its PLL lock, when re-read after the load. Another HBM overclocking project reported clocks backing off under load on some SXM2 cards. This check catches that instead of scoring a silently slower card.
+- **Protective throttling:** NVIDIA's throttle reasons report thermal slowdown, hardware slowdown or a power brake. Being held at the power limit is normal and allowed.
+- **Heat:** the GPU or HBM temperature is over its limit, either now or **where it is heading** (see below).
+
+### Judging heat on short trials
+
+A 25-second trial on an air-cooled passive card ends long before the card stops warming up. Judging only the hottest reading lets a setting pass that would overheat ten minutes later. RunV100 fits the temperature trace to the first-order heating curve, `T(t) = T∞ − (T∞ − T₀)·e^(−t/τ)`, and judges the predicted end temperature T∞:
+
+- The later two-thirds of the run are split into three windows.
+- The ratio of successive rises gives `e^(−Δ/τ)`.
+- The ratio is capped at 0.9 and the predicted rise at 25 °C, so one noisy window can't predict a runaway.
+
+The same applies to HBM, which has its own limit (default 85 °C, kept 3 °C under the card's own HBM maximum when NVML reports one). The soak is the final proof.
+
+## How it compares
+
+Nothing we found searches HBM clock, core clock and power limit together on a V100 under GPU and HBM temperature limits, with checked results. Point by point:
+
+| Tool | Tunes | Search | Stability check | AI-aware | V100 |
+|---|---|---|---|---|---|
+| **RunV100** | HBM clock, core application clock, power limit | Stock-up walk, exact memory edge with headroom, predicted temperatures, cheapest-of-fastest pick, soak | Every memory word over 80% of the memory, exact tensor results, ECC, PLL back-off, throttle reasons | Yes: LLM / balanced / training scores | Yes, Windows, NVIDIA's own 582 driver |
+| NVIDIA OC Scanner (Afterburner, GPU Tweak, Precision X1) | Core V/F curve offset | Driver scanner | NVIDIA's test load | No | GeForce only; Tesla/TCC not supported as far as we can find; no memory |
+| nvidia-smi / NVML | Application clocks, locked clocks, power | None (manual) | None | No | Memory clock locked |
+| NVIDIA DCGM | Nothing (diagnostics; power profiles are Blackwell+) | None | Strongest diagnostics: stress, memtest, XID, ECC, performance consistency | Partly | Linux only |
+| Zeus / Perseus (ML.ENERGY) | Power limit (Zeus), per-stage frequency (Perseus), batch size | Profiles the user's own training job | None (no overclock) | Yes: energy/time with a slowdown limit | Yes, Linux, no memory clock |
+| LACT / GreenWithEnvy | Offsets, power, fans | None | None | No | Data-center support unverified |
+| gpu-burn | Nothing | None | Tensor-core stress with compares | No | Linux |
+| Other V100 HBM overclocks (Linux driver parameter, a systemd register script, a vBIOS memory-profile edit) | HBM clock to a fixed value | None | None, or per-GPU back-off tracking | No | Fixed clocks; the Linux driver report found 1107 MHz unsafe on some SXM2 boards |
+
+### Where others are still better
+
+- **Zeus/Perseus profile the user's real job** and can optimize energy, not just speed. RunV100 tunes against a proxy load. The profiles bring the proxy close to real use, but they are not the user's own model. Idea for later: time a llama.cpp or PyTorch step per candidate.
+- **DCGM diagnostics are broader and longer** (XID events, performance consistency, 10-minute memtests). RunV100's checks cover the same failure classes that matter for a memory overclock (wrong data, ECC, PLL back-off, throttling), and Thorough mode soaks for 20 minutes. DCGM is Linux-only, so it doesn't apply where RunV100 runs.
+- **Separate prefill and decode clocks** (research such as GreenLLM) beat any single setting for LLM serving. One Windows setting can't switch per phase. The LLM profile is the best single compromise.
+- **Energy objectives.** RunV100 maximizes speed. Its cheapest-of-fastest rule takes the free efficiency (same speed, less power), but it doesn't trade speed for energy. A "most tokens per watt" profile would be a small addition.
+
+### Risks we track
+
+- NVIDIA marks application clocks as deprecated, to be removed in CUDA 14.0. The 582 driver has them. If a future driver drops them, the core phase should move to locked clocks (`nvmlDeviceSetGpuLockedClocks`); the memory and power phases are unaffected.
+- There is one HBM temperature reading for all four stacks, and no die-hotspot reading on V100 (see the sensor panel).
+
+## Hardware status
+
+- **Verified on a V100-PCIE-32GB (Windows, 582 driver):** the stock benchmark: 812 GB/s copies, 105.8 TFLOPS FP16 tensor, 14.0 TFLOPS FP32.
+- **Built, but its first hardware run is pending:** the new load (memory test over most of the memory, read bandwidth, throttle reasons, temperature prediction). The hidden `RunV100 --load <file> [seconds]` mode runs it at the current settings and changes nothing.
+- **Not yet run on hardware:** the optimizer's raised clocks, because Windows test signing is off on the test PC, so the helper driver cannot load. SXM2, FHHL and V100S detection follows the PCI ID table but has not been tried on those cards.

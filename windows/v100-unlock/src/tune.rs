@@ -234,10 +234,17 @@ pub fn weighted(bw: f64, tensor: f64, bw0: f64, tensor0: f64, profile: Profile) 
 /// T(t) = T∞ − (T∞ − T₀)·e^(−t/τ). The later two thirds of the run are cut
 /// into three equal windows; with their means T₁, T₂, T₃ the ratio
 /// r = (T₃ − T₂)/(T₂ − T₁) is e^(−Δ/τ), and T∞ = T₃ + (T₃ − T₂)·r/(1 − r).
-/// r is capped at 0.9 (very slow heating looks like a straight line in a
-/// short run, and the cap keeps one noisy window from predicting a
-/// runaway) and the predicted rise at 25 °C. Falling or flat temperatures
-/// settle at the last window. None with fewer than 12 samples over 9 s.
+/// Falling or flat temperatures settle at the last window.
+///
+/// None when the run cannot tell: fewer than 12 samples over 9 s, or a
+/// rise that is still a straight line (r > [`SETTLE_MAX_R`]). On a passive
+/// V100 a cold card climbs linearly for minutes, and extrapolating that
+/// line is a guess, not a measurement; the optimizer heat-soaks the card
+/// at stock first so later trials start near their equilibrium instead.
+/// The predicted rise is capped at 25 °C.
+/// The largest window-to-window rise ratio [`settle`] extrapolates.
+pub const SETTLE_MAX_R: f64 = 0.85;
+
 pub fn settle(trace: &[(f64, f64)]) -> Option<f64> {
     let (first, last) = (trace.first()?.0, trace.last()?.0);
     if trace.len() < 12 || last - first < 9.0 {
@@ -257,7 +264,10 @@ pub fn settle(trace: &[(f64, f64)]) -> Option<f64> {
         // flat, falling, or a step: no further climb to predict
         return Some(t3.max(trace.last()?.1).min(peak.max(t3)));
     }
-    let r = (d2 / d1).min(0.9);
+    let r = d2 / d1;
+    if r > SETTLE_MAX_R {
+        return None;
+    }
     let rise = (d2 * r / (1.0 - r)).min(25.0);
     Some(t3 + rise)
 }
@@ -758,19 +768,28 @@ mod tests {
                 (t, (40.0 + 40.0 * (1.0 - (-t / 60.0f64).exp())).round())
             }).collect()
         };
-        let short = settle(&heat(25.0)).unwrap();
-        assert!(short > 70.0 && short < 84.0, "25 s run predicts {short}");
-        assert!(heat(25.0).last().unwrap().1 < 58.0, "while the reading itself is still far below");
+        // 25 s of a 60 s time constant is still a straight line: no guess
+        assert_eq!(settle(&heat(25.0)), None);
         let long = settle(&heat(120.0)).unwrap();
         assert!((long - 80.0).abs() < 3.0, "120 s run predicts {long}");
+        assert!(heat(120.0).last().unwrap().1 < 76.0, "while the reading itself is still below");
+        // a warm card (started at 70 of 80) settles from a short run
+        let warm: Vec<(f64, f64)> = (0..100)
+            .map(|i| {
+                let t = i as f64 / 4.0;
+                (t, (70.0 + 10.0 * (1.0 - (-t / 20.0f64).exp())).round())
+            })
+            .collect();
+        let w = settle(&warm).unwrap();
+        assert!((w - 80.0).abs() < 2.5, "warm 25 s run predicts {w}");
         // a flat card settles where it is
         let flat: Vec<(f64, f64)> = (0..100).map(|i| (i as f64 / 4.0, 61.0)).collect();
         assert_eq!(settle(&flat), Some(61.0));
         // too little data
         assert_eq!(settle(&heat(5.0)), None);
-        // a runaway is capped at 25 °C over the last window
+        // a straight climb is not extrapolated
         let line: Vec<(f64, f64)> = (0..100).map(|i| (i as f64 / 4.0, 40.0 + i as f64)).collect();
-        assert!(settle(&line).unwrap() <= 40.0 + 99.0 + 25.0);
+        assert_eq!(settle(&line), None);
     }
 
     #[test]

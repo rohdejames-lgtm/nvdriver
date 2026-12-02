@@ -46,6 +46,9 @@ const TRIAL_S: u64 = 25;
 const SOAK_S: u64 = 120;
 const THOROUGH_TRIAL_S: u64 = 120;
 const THOROUGH_SOAK_S: u64 = 1200;
+/// The longest the stock heat soak runs before the first raised setting.
+const WARMUP_S: u64 = 300;
+const THOROUGH_WARMUP_S: u64 = 600;
 
 struct Lab {
     mode: LabMode,
@@ -274,6 +277,33 @@ struct Watch {
     power_capped: u32,
 }
 
+/// The temperatures have levelled off: over the last 30 s (after at
+/// least 60 s) the GPU rose under 1 °C and the HBM under 1.5 °C, comparing
+/// the mean of the last 10 s with the mean of the 10 s from 30 s ago.
+/// (seconds, GPU °C, HBM °C) and a reading picked from it.
+type TraceSample = (f64, f64, Option<f64>);
+type Pick<'a> = &'a dyn Fn(&TraceSample) -> Option<f64>;
+
+fn settled(trace: &[TraceSample]) -> bool {
+    let Some(&(now, _, _)) = trace.last() else { return false };
+    if now < 60.0 {
+        return false;
+    }
+    let mean = |from: f64, to: f64, f: Pick| {
+        let v: Vec<f64> = trace.iter().filter(|s| s.0 >= from && s.0 < to).filter_map(f).collect();
+        (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
+    };
+    let rise = |f: Pick| {
+        Some(mean(now - 10.0, now + 1.0, f)? - mean(now - 30.0, now - 20.0, f)?)
+    };
+    let gpu_ok = rise(&|s| Some(s.1)).is_some_and(|r| r < 1.0);
+    let hbm_ok = match rise(&|s| s.2) {
+        Some(r) => r < 1.5,
+        None => trace.iter().all(|s| s.2.is_none()),
+    };
+    gpu_ok && hbm_ok
+}
+
 impl Watch {
     /// Where the GPU and HBM temperatures were heading, °C.
     fn settle(&self) -> (Option<f64>, Option<f64>) {
@@ -289,6 +319,7 @@ impl Watch {
 fn monitored<T: Send>(
     g: &Gpus,
     limit: Option<Duration>,
+    until_settled: bool,
     temps: Temps,
     work: impl Fn(&crate::gpu::Cuda, &crate::gpu::Device, &crate::gpu::Live, &AtomicBool) -> Result<T, String> + Sync,
 ) -> (Vec<Result<T, String>>, Watch) {
@@ -317,7 +348,7 @@ fn monitored<T: Send>(
             let hbm = samples.iter().filter_map(|s| s.mem_temp_c).max();
             let power = samples.iter().map(|s| s.power_w).fold(0.0, f64::max);
             let core = samples.iter().map(|s| s.core_mhz as f64).sum::<f64>() / samples.len().max(1) as f64;
-            if !samples.is_empty() {
+            if !samples.is_empty() && !halt.load(Ordering::Relaxed) {
                 watch.trace.push((start.elapsed().as_secs_f64(), temp as f64, hbm.map(|h| h as f64)));
                 for s in &samples {
                     watch.protect |= s.throttle & crate::gpu::THROTTLE_PROTECT;
@@ -361,7 +392,7 @@ fn monitored<T: Send>(
                 watch.too_hot = true;
                 halt.store(true, Ordering::Relaxed);
             }
-            if stop_requested() || limit.is_some_and(|l| start.elapsed() > l) {
+            if stop_requested() || limit.is_some_and(|l| start.elapsed() > l) || (until_settled && settled(&watch.trace)) {
                 halt.store(true, Ordering::Relaxed);
             }
         }
@@ -556,7 +587,7 @@ fn run_bench(g: &Gpus, label: &str, temps: Temps) -> Result<BenchResult, String>
         l.limit[T_HBM] = Some(temps.hbm as f64);
     });
     say(&format!("Benchmark ({label}) on {} card{}...", g.cards.len(), if g.cards.len() == 1 { "" } else { "s" }));
-    let (results, watch) = monitored(g, None, temps, crate::gpu::bench);
+    let (results, watch) = monitored(g, None, false, temps, crate::gpu::bench);
     if stop_requested() {
         return Err("stopped".into());
     }
@@ -678,7 +709,8 @@ fn bench_cli(args: &[String]) -> i32 {
 }
 
 /// `RunV100 --load <file> [seconds]`: the optimizer's AI load at the
-/// current settings for `seconds` (default 60), written to a file: memory
+/// current settings until the temperatures level off or `seconds` (default
+/// 60) pass, under the default limits, written to a file: memory
 /// test coverage and result, read bandwidth, tensor throughput, the
 /// temperature trace and where it was heading, throttle reasons. Changes
 /// nothing (no clocks, no power), so it runs without the helper.
@@ -688,7 +720,9 @@ fn load_cli(args: &[String]) -> i32 {
     let text = match open_gpus() {
         Err(e) => format!("error={e}\r\n"),
         Ok(g) => {
-            let (results, watch) = monitored(&g, Some(Duration::from_secs(secs)), Temps { core: 88, hbm: MAX_MEM_TEMP }, crate::gpu::load);
+            let temps = g.limits(Temps { core: DEFAULT_MAX_TEMP, hbm: DEFAULT_MAX_MEM_TEMP });
+            // like the optimizer's heat soak: stops early once the temperatures level off
+            let (results, watch) = monitored(&g, Some(Duration::from_secs(secs)), true, temps, crate::gpu::load);
             let (settle, settle_hbm) = watch.settle();
             let mut t = String::new();
             for (card, r) in g.cards.iter().zip(&results) {
@@ -702,8 +736,12 @@ fn load_cli(args: &[String]) -> i32 {
             }
             let n = watch.samples.max(1) as f64;
             t += &format!(
-                "seconds={secs}\r\nmax_temp_c={}\r\nmax_mem_temp_c={}\r\nsettle_temp_c={}\r\nsettle_mem_temp_c={}\r\n\
+                "seconds={secs}\r\nran_s={:.0}\r\nlevelled_off={}\r\nlimits=GPU {} °C, HBM {} °C\r\nmax_temp_c={}\r\nmax_mem_temp_c={}\r\nsettle_temp_c={}\r\nsettle_mem_temp_c={}\r\n\
                  avg_power_w={:.1}\r\navg_core_mhz={:.0}\r\npower_capped_pct={}\r\nprotective_throttle={}\r\ntoo_hot={}\r\n",
+                watch.trace.last().map_or(0.0, |t| t.0),
+                settled(&watch.trace),
+                temps.core,
+                temps.hbm,
                 watch.max_temp_c,
                 hbm_text(watch.max_mem_temp_c),
                 settle.map_or("unknown".into(), |v| format!("{v:.1}")),
@@ -742,6 +780,10 @@ struct WinRig<'a> {
     stock: u8,
     trial_s: u64,
     soak_s: u64,
+    /// The longest the stock heat soak runs.
+    warmup_s: u64,
+    /// The last trial ran too hot: let the card cool before the next.
+    was_hot: bool,
     /// The memory clock the cards are at now.
     ndiv: u8,
     power_w: u32,
@@ -835,9 +877,11 @@ impl WinRig<'_> {
     }
 
     /// Lets a hot card cool a little so one trial does not inherit the last one's heat.
+    /// Lets a card that just ran too hot come back under its limits, so
+    /// the next trial is not failed by the last one's heat.
     fn cool_down(&self) {
-        let target = self.temps.core.saturating_sub(8);
-        let hbm_target = self.temps.hbm.saturating_sub(8);
+        let target = self.temps.core.saturating_sub(4);
+        let hbm_target = self.temps.hbm.saturating_sub(4);
         let until = Instant::now() + Duration::from_secs(90);
         loop {
             let samples: Vec<_> = self.g.cards.iter().filter_map(|c| self.g.nvml.sample(c.nvml)).collect();
@@ -883,8 +927,14 @@ impl tune::Rig for WinRig<'_> {
         }
         self.trials += 1;
         say(&format!("Trial {} ({}): {}", self.trials, phase_name(phase), setting_text(&s)));
-        self.cool_down();
-        let seconds = if phase == tune::Phase::Soak { self.soak_s } else { self.trial_s };
+        if std::mem::take(&mut self.was_hot) {
+            self.cool_down();
+        }
+        let seconds = match phase {
+            tune::Phase::Soak => self.soak_s,
+            tune::Phase::Baseline => self.warmup_s,
+            _ => self.trial_s,
+        };
         lab(|l| {
             l.title = format!("Optimizing: trial {}", self.trials);
             l.phase = Some(phase);
@@ -893,6 +943,8 @@ impl tune::Rig for WinRig<'_> {
                 format!("Core {} MHz  ·  power limit {} W", s.core_mhz, s.power_w),
                 if phase == tune::Phase::Soak {
                     format!("Soak: the winner runs {} to prove it holds", duration_text(seconds))
+                } else if phase == tune::Phase::Baseline {
+                    format!("Heat soak at stock: runs until the temperatures level off (up to {})", duration_text(seconds))
                 } else {
                     format!("AI load: copies + tensor math, checked, {}", duration_text(seconds))
                 },
@@ -907,7 +959,19 @@ impl tune::Rig for WinRig<'_> {
         read_banks();
         let ecc_before: Vec<_> = self.g.cards.iter().map(|c| self.g.nvml.ecc(c.nvml)).collect();
         lab(|l| l.clock = Some((Instant::now(), Duration::from_secs(seconds))));
-        let (results, watch) = monitored(self.g, Some(Duration::from_secs(seconds)), self.temps, crate::gpu::load);
+        // the stock baseline heat-soaks the card: it runs until the
+        // temperatures level off, so every later trial starts warm
+        let soak_in = phase == tune::Phase::Baseline;
+        let (results, watch) = monitored(self.g, Some(Duration::from_secs(seconds)), soak_in, self.temps, crate::gpu::load);
+        if soak_in {
+            let s = watch.trace.last().map_or(0.0, |t| t.0);
+            say(&format!(
+                "  heat soak: {s:.0} s, GPU {} °C, HBM {}{}",
+                watch.trace.last().map_or(0.0, |t| t.1),
+                hbm_text(watch.trace.last().and_then(|t| t.2).map(|h| h as u32)),
+                if settled(&watch.trace) { ", levelled off" } else { ", still rising at the time limit" }
+            ));
+        }
         lab(|l| l.clock = None);
 
         let n = watch.samples.max(1) as f64;
@@ -974,9 +1038,11 @@ impl tune::Rig for WinRig<'_> {
         t.verdict = if stop_requested() {
             Verdict::Stopped
         } else if watch.too_hot {
+            self.was_hot = true;
             Verdict::TooHot
         } else if let Some(why) = heading_hot.filter(|_| problem.is_none()) {
             say(&format!("  -> {why}"));
+            self.was_hot = true;
             Verdict::TooHot
         } else if let Some((verdict, why)) = problem {
             say(&format!("  -> {why}"));
@@ -1088,6 +1154,8 @@ fn run_optimizer(g: &Gpus, opts: &Options) -> Result<Option<(tune::Trial, tune::
         stock,
         trial_s,
         soak_s,
+        warmup_s: if opts.thorough { THOROUGH_WARMUP_S } else { WARMUP_S },
+        was_hot: false,
         ndiv: stock,
         power_w: power_default,
         core_mhz: core_default,
@@ -1933,8 +2001,8 @@ fn paint_chip(hdc: HDC, g: &Gdi, l: &Lab) {
     let y = 566;
     fill(hdc, rect(x0 + 6, y - 6, x1 - 6, y - 5), rgb((44, 48, 56)));
     let (title, note) = match &l.banks {
-        Some(b) => ("MEMORY BANKS", format!("target {:.0} MHz · read {}", b.target_mhz, b.at)),
-        None => ("MEMORY BANKS", "read by the helper driver".to_string()),
+        Some(b) => ("MEMORY BANKS", format!("{:.0} MHz · {}", b.target_mhz, b.at)),
+        None => ("MEMORY BANKS", "via the helper".to_string()),
     };
     text(hdc, title, rect(x0 + 6, y, x1, y + 16), g.tiny, rgb(MUTED), DT_SINGLELINE | DT_LEFT);
     text(hdc, &note, rect(x0 + 6, y, x1 - 4, y + 16), g.tiny, rgb(DIM), DT_SINGLELINE | DT_RIGHT);
