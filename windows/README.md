@@ -20,86 +20,75 @@ Memory-bound work speeds up the most. The upstream tool measured +10% plain
 LLM decode at 1053 MHz. Compute-bound work (large GEMMs) changes little. VRAM
 capacity does not change.
 
+## Using it: `RunV100.exe`
+
+One file. Copy `RunV100.exe` anywhere (for example your desktop) and
+double-click it **after each reboot**. It asks for Administrator rights
+(UAC), then:
+
+1. **First time only:** if Windows test signing is off, it explains why it is
+   needed and offers to turn it on. Reboot, then double-click it again.
+   (Secure Boot is already off on this PC. A "Test Mode" watermark appears on
+   the desktop.)
+2. Installs and starts its built-in helper driver `v100bar0.sys`.
+3. Reads the V100's ECC counters. If this boot already has uncorrected errors
+   or a pending page retirement, it stops and leaves stock clocks.
+4. Raises the memory clock, waits for all 16 memory-partition PLLs to lock,
+   and measures the real clock from the DRAM cycle counters. If anything is
+   off, it puts the old clock back.
+5. Starts a hidden **ECC watchdog**. Every 30 s it reads the ECC counters. On
+   the first new error, or if `nvidia-smi` hangs, it restores stock clocks and
+   sets a trip flag. The next run then shows what happened and asks before
+   overclocking again.
+
+Close the window when it says "Done". Double-click it again at any time to see
+the real memory clock, and to **R**estore stock clocks or **U**ninstall.
+
+Settings are in `RunV100.cfg`, created next to the exe on first run:
+
+```
+ndiv=78        # 66..82, see the table above
+core_mhz=0     # 0 = leave the core alone; up to 1380 (NVIDIA's own limit)
+```
+
+Notes:
+
+* A reboot always returns stock clocks. The helper writes nothing to the
+  card's firmware.
+* Signing out of Windows stops the watchdog, while the raised clock stays
+  until the next reboot. Run RunV100 again after signing back in.
+* `nvidia-smi` keeps reporting 877 MHz. RunV100's status shows the real clock.
+* Watchdog log: `C:\ProgramData\V100Unlock\runv100.log`.
+
+## Find your card's clock (recommended)
+
+Your card has 72 lifetime corrected memory errors and 2 retired pages from its
+past. Step up gradually: set `ndiv=72` in `RunV100.cfg`, run RunV100, and use
+the card normally for a day. If the watchdog never trips, go to 75, then 78.
+If it trips at a step, use the step below it.
+
 ## How it works
 
 * `v100bar0.sys` is a small kernel helper, not a GPU driver. It maps the V100's
-  register window a second time and does single register reads and writes for
-  `v100-unlock.exe`. It refuses every write except the one memory-clock
-  register, and only with stock dividers at 810–1107 MHz. Only an elevated
-  Administrator can open it.
-* `v100-unlock.exe` checks the card, changes the clock in about 0.1 ms, waits
-  for all 16 memory-partition PLLs to lock, and measures the real clock from
-  the DRAM cycle counters. If anything is off, it puts the old clock back.
-* The change does not survive a reboot. The startup task re-applies it at
-  every boot.
-* `nvidia-smi` keeps reporting 877 MHz. `v100-unlock status` shows the real
-  clock.
+  register window a second time and does single register reads and writes. It
+  refuses every write except the one memory-clock register, and only with
+  stock dividers at 810–1107 MHz. Only an elevated Administrator can open it.
+* RunV100 contains the whole `v100-unlock` tool. `v100-unlock.exe` is the same
+  tool as a command line (`status`, `apply --ndiv N`, `restore`).
+* Your 3080 and 4070 are not touched.
 
-## One-time setup (you do these)
+## Advanced: automatic at startup instead
 
-1. In an **elevated** Command Prompt run `bcdedit /set testsigning on`, then
-   reboot. Secure Boot is already off on this PC. A "Test Mode" watermark
-   appears on the desktop. The helper is signed with a local test
-   certificate, so Windows loads it only in this mode.
-2. In an elevated PowerShell:
-   ```powershell
-   cd X:\NVDriver-Win\V100Unlock\src\windows
-   .\install.ps1
-   ```
-   This installs and starts the helper, then runs a read-only
-   `v100-unlock status`. Nothing is overclocked yet.
-
-## Find your card's clock (recommended before enabling at startup)
-
-Your card has 72 lifetime corrected memory errors and 2 retired pages from its
-past. Step up gradually, and keep ECC on so errors are caught:
-
-```powershell
-$u = 'X:\NVDriver-Win\V100Unlock\bin\v100-unlock.exe'
-& $u apply --ndiv 72                 # +10.8%
-# run your normal AI workload for 15+ minutes, then:
-nvidia-smi -i 2 --query-gpu=ecc.errors.corrected.volatile.total,ecc.errors.uncorrected.volatile.total,retired_pages.pending --format=csv
-& $u apply --ndiv 75                 # if still 0 / 0 / No
-& $u apply                           # 78 = 1053 MHz
-& $u restore                         # back to stock at any time
-```
-
-If the corrected or uncorrected counts rise above 0 at a step, use the step
-below it.
-
-## Run it at every startup
-
-```powershell
-.\install.ps1 -EnableAtStartup -Ndiv 78            # or the NDIV you settled on
-.\install.ps1 -EnableAtStartup -Ndiv 78 -CoreMHz 1380   # also pin the core clock
-```
-
-This registers the scheduled task **V100 HBM Unlock**. It runs as SYSTEM one
-minute after boot and does the following:
-
-1. Starts the helper and waits for the V100 to appear.
-2. Refuses to overclock if this boot already has uncorrected errors or a
-   pending page retirement.
-3. Optionally sets NVIDIA application clocks with `nvidia-smi -ac 877,<CoreMHz>`.
-   This stays within NVIDIA's own limit of 1380 MHz on V100 PCIe. Stock is
-   1230 MHz.
-4. Applies the memory clock.
-5. **Runs an ECC watchdog** every 30 s. On the first new ECC error it restores
-   stock clocks and writes `ECC_TRIPPED.txt`. Later boots then stay at stock
-   until you delete that file.
-
-Logs: `X:\NVDriver-Win\V100Unlock\bin\logs\`. To start the task without
-rebooting: `Start-ScheduledTask 'V100 HBM Unlock'`.
+`install.ps1 -EnableAtStartup -Ndiv 78` installs the helper under
+`X:\NVDriver-Win\V100Unlock\bin` and registers a SYSTEM scheduled task that
+does the same as RunV100 one minute after every boot (`v100-startup.ps1`,
+logs in `bin\logs`, trip file `ECC_TRIPPED.txt`). `uninstall.ps1` removes it.
+Use either this or RunV100, not both.
 
 ## Undo
 
-```powershell
-X:\NVDriver-Win\V100Unlock\bin\uninstall.ps1      # task, restore stock, remove helper
-bcdedit /set testsigning off                       # then reboot
-```
-
-A reboot always returns stock clocks. The helper writes nothing to the card's
-firmware.
+Run RunV100 and press **U**. Then, if you want, `bcdedit /set testsigning off`
+in an Administrator prompt and reboot.
 
 ## Safety design and independent review
 
@@ -118,9 +107,10 @@ before anything was loaded. Every finding was fixed:
 * Only an elevated Administrator can open the helper, one handle at a time.
   That handle is also the tool's lock, so no shared lock file exists that a
   user could hold to block a restore.
-* The install folder is limited to Administrators and SYSTEM, because the boot
-  task runs from it as SYSTEM.
-* The watchdog covers every V100 and gives each `nvidia-smi` call 20 s. A hang
+* The startup-task install folder is limited to Administrators and SYSTEM,
+  because the task runs from it as SYSTEM. RunV100 copies the helper into
+  `C:\Windows\System32\drivers`, which only administrators can change.
+* The watchdog (RunV100 or the startup task) covers every V100 and gives each `nvidia-smi` call 20 s. A hang
   counts as a failure and triggers a restore. Restores are retried, and a
   failed one is recorded.
 
@@ -129,7 +119,8 @@ PCI location it reports, because it cannot read PCI config space itself.
 
 ## Building
 
-`build.ps1` builds both files into `out\` using MSVC, the WDK copy under
+`build.ps1` builds `v100bar0.sys`, `v100-unlock.exe` and `RunV100.exe` (with
+the signed helper embedded) into `out\` using MSVC, the WDK copy under
 `X:\NVDriver-Win\Team1\toolchains`, and a private Rust toolchain installed by
 `setup-rust.ps1` under `X:\NVDriver-Win\toolchains\rust`. It also runs the
 tool's test suite.

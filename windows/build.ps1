@@ -1,6 +1,7 @@
 <#
 .SYNOPSIS
-  Builds v100bar0.sys (kernel helper, test-signed) and v100-unlock.exe into windows\out.
+  Builds v100bar0.sys (kernel helper, test-signed), v100-unlock.exe and
+  RunV100.exe (one-click front end with the signed helper embedded) into windows\out.
 
 .DESCRIPTION
   Needs: Visual Studio 2022 Build Tools (MSVC), the WDK kernel headers/libs
@@ -89,12 +90,16 @@ if (-not $SkipRust) {
     $env:PATH = (Join-Path $env:CARGO_HOME 'bin') + ';' + $env:PATH
     $crate = Join-Path $PSScriptRoot 'v100-unlock'
     $env:CARGO_TARGET_DIR = Join-Path $Out 'cargo-target'
+    # RunV100.exe embeds the helper; build.rs reads it from here.
+    $env:V100BAR0_SYS = $sys
     Push-Location $crate
     try {
         Run $cargo @('build', '--release', '--locked')
         Run $cargo @('test', '--release', '--locked')
     } finally { Pop-Location }
-    Copy-Item (Join-Path $env:CARGO_TARGET_DIR 'release\v100-unlock.exe') $Out -Force
+    foreach ($e in 'v100-unlock.exe', 'RunV100.exe') {
+        Copy-Item (Join-Path $env:CARGO_TARGET_DIR "release\$e") $Out -Force
+    }
 }
 
 Get-ChildItem $Out -File | Where-Object { $_.Extension -in '.sys', '.exe' } |
