@@ -53,6 +53,14 @@ The search changes in two places. The core walk stops at the first higher clock 
 
 This profile also runs cooler, which matters on a passively cooled card whose HBM2 is near its limit at stock.
 
+It can run without the helper driver, so without test signing and without a reboot:
+
+```
+RunV100.exe --efficiency [results-file] [thorough]
+```
+
+This runs the efficiency search with the HBM2 left at stock, tuning only the power limit and core clock through NVML. Afterwards power and clocks go back to stock and nothing is saved. The results file (default `C:\ProgramData\V100Unlock\efficiency.txt`) holds the setting it would keep, its work per watt and the full log.
+
 ### Each trial's workload and checks
 
 Each trial runs the same AI-shaped load on every V100 at once, in rounds:

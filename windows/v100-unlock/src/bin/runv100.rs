@@ -118,6 +118,7 @@ mod win {
             Some("--preview") => return preview(&args[1..]),
             Some("--bench") => return bench_cli(&args[1..]),
             Some("--load") => return load_cli(&args[1..]),
+            Some("--efficiency") => return efficiency_cli(&args[1..]),
             Some("--conflicts") => {
                 let found = conflicting_programs();
                 let text = if found.is_empty() { "none\r\n".to_string() } else { format!("{}\r\n", found.join("\r\n")) };
@@ -586,7 +587,7 @@ mod win {
         match &lab_gpus {
             Some(g) if opts.optimize && !stop_requested() => {
                 step(S_OPT, St::Busy, &format!("max {} / {} °C", opts.max_temp, opts.max_mem_temp));
-                match run_optimizer(g, &opts) {
+                match run_optimizer(g, &opts, true) {
                     Ok(Some((best, stock, score))) => {
                         let s = best.setting;
                         cfg.ndiv = s.ndiv as u32;

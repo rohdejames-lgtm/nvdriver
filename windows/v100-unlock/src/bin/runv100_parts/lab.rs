@@ -772,6 +772,50 @@ fn load_cli(args: &[String]) -> i32 {
     }
 }
 
+/// `RunV100 --efficiency [file] [thorough]`: the efficiency search (most LLM
+/// work per watt) with the memory clock at stock, so it needs only NVML and
+/// no helper driver or test signing. Power and clocks go back to stock
+/// afterwards and nothing is saved: it reports what would be kept. Writes
+/// the result and the full log to `file` (default efficiency.txt in the
+/// data folder). Exit 0 when a setting was found, 2 otherwise.
+fn efficiency_cli(args: &[String]) -> i32 {
+    let path = args.first().cloned().unwrap_or_else(|| data_dir().join("efficiency.txt").display().to_string());
+    let thorough = args.iter().skip(1).any(|a| a.eq_ignore_ascii_case("thorough"));
+    let opts = Options {
+        bench: false,
+        optimize: true,
+        thorough,
+        profile: tune::Profile::Efficient,
+        max_temp: DEFAULT_MAX_TEMP,
+        max_mem_temp: DEFAULT_MAX_MEM_TEMP,
+    };
+    let models = detect_models();
+    say(&format!("Efficiency test on {models} (memory at stock; nothing is saved)"));
+    let (text, ok) = match open_gpus() {
+        Err(e) => (format!("error={e}\r\n"), false),
+        Ok(g) => match run_optimizer(&g, &opts, false) {
+            Ok(Some((best, stock, score))) => (
+                format!(
+                    "result=found\r\nwork_per_watt_pct={score:.1}\r\nkeep=power_w {} core_mhz {} (stock: power_w {} core_mhz {})\r\n\
+                     note=power and clocks are back at stock; nothing was saved\r\n",
+                    best.setting.power_w, best.setting.core_mhz, stock.power_w, stock.core_mhz
+                ),
+                true,
+            ),
+            Ok(None) => ("result=stopped\r\n".into(), false),
+            Err(e) => (format!("result=none\r\nerror={e}\r\n"), false),
+        },
+    };
+    reset_board_knobs();
+    let debug = ui().debug.clone();
+    let _ = std::fs::write(&path, format!("{text}\r\n{debug}"));
+    if ok {
+        0
+    } else {
+        2
+    }
+}
+
 // ==========================================================================
 // Optimizer
 // ==========================================================================
@@ -1129,7 +1173,9 @@ fn duration_text(seconds: u64) -> String {
     }
 }
 
-fn run_optimizer(g: &Gpus, opts: &Options) -> Result<Option<(tune::Trial, tune::Setting, f64)>, String> {
+/// `memory` false keeps the HBM2 at stock: only NVML's power limit and core
+/// clocks are tuned, which needs no helper driver (and so no test signing).
+fn run_optimizer(g: &Gpus, opts: &Options, memory: bool) -> Result<Option<(tune::Trial, tune::Setting, f64)>, String> {
     let temps = g.limits(opts.temps());
     let stock = stock_ndiv();
     let (power_min, power_max, power_default, _) =
@@ -1137,7 +1183,7 @@ fn run_optimizer(g: &Gpus, opts: &Options) -> Result<Option<(tune::Trial, tune::
     let (core_default, supported) = g.nvml.core_clocks(g.cards[0].nvml).ok_or("NVML cannot read the supported core clocks")?;
     let limits = tune::Limits {
         profile: opts.profile,
-        ndivs: tune::Limits::ndiv_ladder(stock),
+        ndivs: if memory { tune::Limits::ndiv_ladder(stock) } else { vec![stock] },
         cores: tune::core_ladder(&supported, core_default, 6),
         power_default_w: power_default,
         power_min_w: power_min,
@@ -1152,7 +1198,9 @@ fn run_optimizer(g: &Gpus, opts: &Options) -> Result<Option<(tune::Trial, tune::
         limits.ndivs,
         limits.cores
     ));
-    if limits.ndivs.len() < 2 {
+    if !memory {
+        say("The memory clock stays at stock (that needs the helper driver); core clock and power limit are tuned.");
+    } else if limits.ndivs.len() < 2 {
         say("These cards already ship at the top of the memory ladder; the optimizer tunes core and power only.");
     }
     lab(|l| {
