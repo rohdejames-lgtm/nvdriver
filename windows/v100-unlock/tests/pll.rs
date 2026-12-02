@@ -180,6 +180,36 @@ fn status_reports_a_broken_card_without_hiding_the_good_ones() {
 }
 
 #[test]
+fn status_detail_lists_every_pll_and_partition() {
+    use v100_unlock::card::{model_for, Card};
+    use v100_unlock::run::Unit;
+    use v100_unlock::status::status_detail;
+
+    let clock = SimClock::new();
+    let good = SimCard::new(&clock, 0x1db1, 65, Fault::Healthy);
+    let dead = SimCard::new(&clock, 0x1db1, 65, Fault::DeadPartition);
+    let unit = |bus: u8, sim| Unit {
+        card: Card {
+            bdf: format!("0000:{bus:02x}:00.0").parse().unwrap(),
+            model: model_for(0x1db1).unwrap(),
+        },
+        regs: Regs::new(sim, Access::ReadOnly),
+    };
+    let units = [unit(4, &good), unit(6, &dead)];
+
+    let (lines, all_ok) = status_detail(&units, &clock);
+
+    assert!(!all_ok);
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert!(lines[0].contains("(NDIV 65)"), "{lines:?}");
+    let pll = "877.5,".repeat(8);
+    assert_eq!(lines[1], format!("banks 04:00.0 pll={} lock={}", &pll[..pll.len() - 1], "1".repeat(16)));
+    assert!(lines[3].starts_with("banks 06:00.0 pll=- lock="), "{lines:?}");
+    assert!(!lines[3].ends_with(&"1".repeat(16)), "{lines:?}");
+    assert!(good.writes().is_empty() && dead.writes().is_empty());
+}
+
+#[test]
 fn status_flags_a_clock_that_measures_wrong() {
     use v100_unlock::card::{model_for, Card};
     use v100_unlock::run::Unit;

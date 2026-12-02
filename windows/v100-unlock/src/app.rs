@@ -11,7 +11,7 @@ use crate::outcome::{Kind, Outcome};
 use crate::protocol::{encode, Line};
 use crate::run::{run, Goal, Unit};
 use crate::sim::{Fault, SimCard, SimClock};
-use crate::status::status;
+use crate::status::{status, status_detail};
 
 /// Simulated cards are V100-SXM2-16GBs at stock, from PCI bus 04 up.
 const SIM_DEVICE: u16 = 0x1db1;
@@ -58,7 +58,14 @@ fn change(cli: &Cli, goal: Goal) -> i32 {
 
 /// 0 when every card answered, 1 when one did not, 2 when it could not start.
 fn show_status(cli: &Cli) -> i32 {
-    match with_cards(cli, Access::ReadOnly, |units, clock| status(units, clock)) {
+    let detail = cli.detail;
+    match with_cards(cli, Access::ReadOnly, |units, clock| {
+        if detail {
+            status_detail(units, clock)
+        } else {
+            status(units, clock)
+        }
+    }) {
         Ok((lines, all_ok)) if !lines.is_empty() => {
             for line in &lines {
                 print_line(line);

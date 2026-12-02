@@ -37,6 +37,15 @@ fn load_library(names: &[&str]) -> Option<*mut c_void> {
     })
 }
 
+/// A symbol that older drivers may not have.
+fn optional<T: Copy>(lib: *mut c_void, name: &str) -> Option<T> {
+    let c = format!("{name}\0");
+    let f = unsafe { GetProcAddress(lib, c.as_ptr()) }?;
+    assert_eq!(std::mem::size_of::<T>(), std::mem::size_of_val(&f));
+    // SAFETY: T is the documented C signature of `name`, a function pointer.
+    Some(unsafe { std::mem::transmute_copy(&f) })
+}
+
 fn c_string(buf: &[c_char]) -> String {
     let bytes: Vec<u8> = buf.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
     String::from_utf8_lossy(&bytes).into_owned()
@@ -544,6 +553,39 @@ pub struct Nvml {
     ecc_total: unsafe extern "C" fn(Ptr, u32, u32, *mut u64) -> i32,
     retired_pending: unsafe extern "C" fn(Ptr, *mut u32) -> i32,
     error_string: unsafe extern "C" fn(i32) -> *const c_char,
+    field_values: Option<unsafe extern "C" fn(Ptr, i32, *mut FieldValue) -> i32>,
+    temp_threshold: Option<unsafe extern "C" fn(Ptr, u32, *mut u32) -> i32>,
+}
+
+/// nvmlFieldValue_t
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FieldValue {
+    field_id: u32,
+    scope_id: u32,
+    timestamp: i64,
+    latency_usec: i64,
+    value_type: u32,
+    ret: i32,
+    value: u64,
+}
+
+/// NVML_FI_DEV_MEMORY_TEMP: the HBM2 temperature.
+const FI_DEV_MEMORY_TEMP: u32 = 82;
+/// NVML_TEMPERATURE_THRESHOLD_MEM_MAX
+const THRESHOLD_MEM_MAX: u32 = 2;
+/// NVML_TEMPERATURE_THRESHOLD_SLOWDOWN
+const THRESHOLD_SLOWDOWN: u32 = 1;
+const THRESHOLD_SHUTDOWN: u32 = 0;
+const THRESHOLD_GPU_MAX: u32 = 3;
+
+/// nvmlDeviceGetTemperatureThreshold results.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TempLimits {
+    pub shutdown: Option<u32>,
+    pub slowdown: Option<u32>,
+    pub mem_max: Option<u32>,
+    pub gpu_max: Option<u32>,
 }
 
 /// A device handle (NVML's pointer, kept as an integer so it can be shared).
@@ -552,6 +594,8 @@ pub type Handle = usize;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Sample {
     pub temp_c: u32,
+    /// HBM2 temperature, when the driver reports it.
+    pub mem_temp_c: Option<u32>,
     pub power_w: f64,
     pub core_mhz: u32,
 }
@@ -580,6 +624,8 @@ impl Nvml {
             ecc_total: sym!(lib, "nvmlDeviceGetTotalEccErrors"),
             retired_pending: sym!(lib, "nvmlDeviceGetRetiredPagesPendingStatus"),
             error_string: sym!(lib, "nvmlErrorString"),
+            field_values: optional(lib, "nvmlDeviceGetFieldValues"),
+            temp_threshold: optional(lib, "nvmlDeviceGetTemperatureThreshold"),
         };
         let r = unsafe { init() };
         if r != 0 {
@@ -622,7 +668,40 @@ impl Nvml {
             (self.power_usage)(d, &mut p);
             (self.clock_info)(d, CLOCK_GRAPHICS, &mut c);
         }
-        Some(Sample { temp_c: t, power_w: p as f64 / 1000.0, core_mhz: c })
+        Some(Sample { temp_c: t, mem_temp_c: self.mem_temp(h), power_w: p as f64 / 1000.0, core_mhz: c })
+    }
+
+    /// The HBM2 temperature, °C, if this driver and card report it.
+    pub fn mem_temp(&self, h: Handle) -> Option<u32> {
+        let f = self.field_values?;
+        let mut v = FieldValue { field_id: FI_DEV_MEMORY_TEMP, ..FieldValue::default() };
+        if unsafe { f(h as Ptr, 1, &mut v) } != 0 || v.ret != 0 {
+            return None;
+        }
+        let c = match v.value_type {
+            0 => f64::from_bits(v.value) as i64,
+            1 => (v.value as u32) as i64,
+            5 => (v.value as u32 as i32) as i64,
+            _ => v.value as i64,
+        };
+        // 0 or absurd values mean "not reported"
+        (1..=150).contains(&c).then_some(c as u32)
+    }
+
+    /// (HBM maximum, GPU slowdown) temperatures from the card's own limits.
+    /// NVIDIA's own temperature limits for the card, °C, each when reported.
+    pub fn temp_limits(&self, h: Handle) -> TempLimits {
+        let Some(f) = self.temp_threshold else { return TempLimits::default() };
+        let read = |kind: u32| {
+            let mut t = 0u32;
+            (unsafe { f(h as Ptr, kind, &mut t) } == 0 && t > 0 && t < 200).then_some(t)
+        };
+        TempLimits {
+            shutdown: read(THRESHOLD_SHUTDOWN),
+            slowdown: read(THRESHOLD_SLOWDOWN),
+            mem_max: read(THRESHOLD_MEM_MAX),
+            gpu_max: read(THRESHOLD_GPU_MAX),
+        }
     }
 
     /// Volatile (this boot) corrected and uncorrected ECC counts, and

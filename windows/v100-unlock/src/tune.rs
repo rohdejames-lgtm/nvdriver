@@ -57,6 +57,8 @@ pub struct Trial {
     pub tensor_tflops: f64,
     /// Hottest reading during the trial, °C.
     pub max_temp_c: u32,
+    /// Hottest HBM2 reading, °C; 0 if the card does not report it.
+    pub max_mem_temp_c: u32,
     /// Average board power, W.
     pub avg_power_w: f64,
     /// Average core clock, MHz.
@@ -95,6 +97,14 @@ pub const SOAK_ATTEMPTS: usize = 4;
 impl Limits {
     /// The HBM NDIV ladder used by the optimizer.
     pub const NDIV_LADDER: [u8; 7] = [65, 69, 72, 75, 78, 80, 82];
+
+    /// The memory ladder for a card that ships at `stock`: stock first,
+    /// then the ladder's steps above it. A V100S (stock 82) gets [82] only.
+    pub fn ndiv_ladder(stock: u8) -> Vec<u8> {
+        let mut v = vec![stock];
+        v.extend(Self::NDIV_LADDER.iter().copied().filter(|&n| n > stock));
+        v
+    }
 
     pub fn stock(&self) -> Setting {
         Setting { ndiv: self.ndivs[0], core_mhz: self.cores[0], power_w: self.power_default_w }
@@ -332,10 +342,28 @@ mod tests {
                 bandwidth_gbs: 800.0 * s.ndiv as f64 / 65.0,
                 tensor_tflops: 90.0 * core / 1230.0,
                 max_temp_c: temp,
+                max_mem_temp_c: 0,
                 avg_power_w: s.power_w as f64,
                 avg_core_mhz: core,
             }
         }
+    }
+
+    #[test]
+    fn the_memory_ladder_starts_at_each_cards_stock() {
+        assert_eq!(Limits::ndiv_ladder(65), vec![65, 69, 72, 75, 78, 80, 82]);
+        assert_eq!(Limits::ndiv_ladder(60), vec![60, 65, 69, 72, 75, 78, 80, 82]);
+        assert_eq!(Limits::ndiv_ladder(82), vec![82]);
+    }
+
+    #[test]
+    fn a_v100s_skips_the_memory_walk() {
+        let mut rig = Fake::new();
+        let lim = Limits { ndivs: Limits::ndiv_ladder(82), ..limits() };
+        let out = optimize(&mut rig, &lim, &mut |_, _, _| {}).unwrap();
+        assert!(rig.log.iter().all(|(s, _)| s.ndiv == 82));
+        assert!(!rig.log.iter().any(|(_, p)| *p == Phase::Memory));
+        assert!(!out.stopped);
     }
 
     fn limits() -> Limits {

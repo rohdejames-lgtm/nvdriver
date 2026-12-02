@@ -173,6 +173,8 @@ mod win {
         busy: bool,
         menu: bool,
         lab: Lab,
+        /// The detected cards, for the header.
+        cards: String,
     }
 
     static UI: Mutex<Ui> = Mutex::new(Ui {
@@ -188,6 +190,7 @@ mod win {
         busy: true,
         menu: false,
         lab: new_lab(),
+        cards: String::new(),
     });
     static MAIN_HWND: AtomicUsize = AtomicUsize::new(0);
     static CHOICE: Mutex<Option<Sender<Choice>>> = Mutex::new(None);
@@ -285,8 +288,9 @@ mod win {
     }
 
     fn clock_label(ndiv: u32) -> String {
-        if ndiv == STOCK_NDIV as u32 {
-            "HBM2 clock: stock 877.5 MHz".into()
+        let stock = stock_ndiv() as u32;
+        if ndiv <= stock {
+            format!("HBM2 clock: stock {} MHz", mhz(stock))
         } else {
             format!("Raise HBM2 clock to {} MHz", mhz(ndiv))
         }
@@ -319,10 +323,15 @@ mod win {
                 return;
             }
         };
+        start_sensor_watch();
+        let cards = detect_models();
+        update(|u| u.cards = cards);
         init_steps(cfg.ndiv);
         lab(|l| {
             l.max_temp = cfg.max_temp;
+            l.max_mem_temp = cfg.max_mem_temp;
             l.sync_temp = true;
+            l.sync_mem = true;
         });
         update(|u| {
             u.subtitle = format!(
@@ -530,6 +539,7 @@ mod win {
             }
         }
         step(S_ECC, St::Ok, &format!("{} card{}, ECC clean", gpus.len(), if gpus.len() == 1 { "" } else { "s" }));
+        read_banks();
 
         // -- start options (the countdown has usually run out by now)
         if !ui().lab.started {
@@ -555,7 +565,7 @@ mod win {
         match &lab_gpus {
             Some(g) if opts.bench => {
                 step(S_BENCH1, St::Busy, "running at stock");
-                match run_bench(g, "before (stock)", opts.max_temp) {
+                match run_bench(g, "before (stock)", opts.temps()) {
                     Ok(b) => {
                         step(S_BENCH1, St::Ok, &format!("{:.0} GB/s · {:.1} TFLOPS", b.bandwidth_gbs, b.tensor_tflops));
                         lab(|l| l.before = bench_values(&b).map(Some));
@@ -573,14 +583,15 @@ mod win {
         // -- optimizer
         match &lab_gpus {
             Some(g) if opts.optimize && !stop_requested() => {
-                step(S_OPT, St::Busy, &format!("max {} °C", opts.max_temp));
-                match run_optimizer(g, opts.max_temp) {
+                step(S_OPT, St::Busy, &format!("max {} / {} °C", opts.max_temp, opts.max_mem_temp));
+                match run_optimizer(g, &opts) {
                     Ok(Some((best, stock, score))) => {
                         let s = best.setting;
                         cfg.ndiv = s.ndiv as u32;
                         cfg.core_mhz = if s.core_mhz == stock.core_mhz { 0 } else { s.core_mhz };
                         cfg.power_w = if s.power_w == stock.power_w { 0 } else { s.power_w };
                         cfg.max_temp = opts.max_temp;
+                        cfg.max_mem_temp = opts.max_mem_temp;
                         match cfg.save() {
                             Ok(path) => say(&format!("Saved to {path} (the old file is RunV100.cfg.bak)")),
                             Err(e) => say(&format!("Could not save RunV100.cfg ({e}); using the result for this run only")),
@@ -613,8 +624,12 @@ mod win {
                 }
             }
         }
-        let code = if cfg.ndiv == STOCK_NDIV as u32 {
-            say("Memory clock stays at stock (877.5 MHz).");
+        let stock = stock_ndiv() as u32;
+        // the clock the cards run at from here: a target at or under the
+        // card's own stock leaves the memory alone
+        let ndiv = cfg.ndiv.max(stock);
+        let code = if cfg.ndiv <= stock {
+            say(&format!("Memory clock stays at stock ({} MHz).", mhz(stock)));
             0
         } else {
             run_cli(&apply_args(cfg.ndiv), true).0
@@ -631,11 +646,12 @@ mod win {
                 return Err((S_CLOCK, format!("the clock change ended in an unknown state (exit {code})"), true));
             }
         }
-        step(S_CLOCK, St::Ok, &format!("{} MHz", mhz(cfg.ndiv)));
+        step(S_CLOCK, St::Ok, &format!("{} MHz", mhz(ndiv)));
+        read_banks();
 
         // -- watchdog
         step(S_WATCH, St::Busy, "");
-        start_watchdog(cfg.ndiv, &baseline).map_err(|e| (S_WATCH, format!("the watchdog did not start: {e}"), true))?;
+        start_watchdog(ndiv, &baseline).map_err(|e| (S_WATCH, format!("the watchdog did not start: {e}"), true))?;
         step(S_WATCH, St::Ok, "every 30 s");
 
         // -- benchmark after
@@ -643,7 +659,7 @@ mod win {
         match (&lab_gpus, &before) {
             (Some(g), Some(b)) if !stop_requested() => {
                 step(S_BENCH2, St::Busy, "running at the new clocks");
-                match run_bench(g, "after", opts.max_temp) {
+                match run_bench(g, "after", opts.temps()) {
                     Ok(a) => {
                         let (lines, summary) = compare(b, &a);
                         for line in &lines {
@@ -685,7 +701,7 @@ mod win {
 
         // -- final check
         step(S_CHECK, St::Busy, "");
-        let summary = final_check(Some(cfg.ndiv), &baseline).map_err(|e| (S_CHECK, e, true))?;
+        let summary = final_check(Some(ndiv), &baseline).map_err(|e| (S_CHECK, e, true))?;
         step(S_CHECK, St::Ok, "passed");
         let bench_line = if bench_line.is_empty() { String::new() } else { format!("\n{bench_line}") };
         Ok(format!("{summary}{bench_line}\nECC clean, watchdog running. Safe to close this window."))
@@ -856,10 +872,13 @@ mod win {
         power_w: u32,
         /// The optimizer's temperature limit, °C.
         max_temp: u32,
+        /// The optimizer's HBM2 temperature limit, °C.
+        max_mem_temp: u32,
     }
 
     const CONFIG_HELP: &str = "# ndiv: HBM2 clock = 13.5 MHz x ndiv. 65 = stock 877.5 MHz, 72 = 972,\r\n\
-        # 75 = 1012, 78 = 1053 (+20%), 80 = 1080, 82 = 1107. Allowed 65..82.\r\n";
+        # 75 = 1012, 78 = 1053 (+20%), 80 = 1080, 82 = 1107. Allowed 60..82.\r\n\
+        # A value at or under the card's own stock (60 FHHL, 82 V100S) leaves the memory alone.\r\n";
 
     impl Config {
         fn path() -> PathBuf {
@@ -871,12 +890,12 @@ mod win {
             let text = match std::fs::read_to_string(&path) {
                 Ok(text) => text,
                 Err(_) => {
-                    let default = Config { ndiv: DEFAULT_NDIV, core_mhz: 0, power_w: 0, max_temp: DEFAULT_MAX_TEMP }.text("");
+                    let default = Config { ndiv: DEFAULT_NDIV, core_mhz: 0, power_w: 0, max_temp: DEFAULT_MAX_TEMP, max_mem_temp: DEFAULT_MAX_MEM_TEMP }.text("");
                     let _ = std::fs::write(&path, &default);
                     default
                 }
             };
-            let mut cfg = Config { ndiv: DEFAULT_NDIV, core_mhz: 0, power_w: 0, max_temp: DEFAULT_MAX_TEMP };
+            let mut cfg = Config { ndiv: DEFAULT_NDIV, core_mhz: 0, power_w: 0, max_temp: DEFAULT_MAX_TEMP, max_mem_temp: DEFAULT_MAX_MEM_TEMP };
             for line in text.lines() {
                 let line = line.trim();
                 if line.is_empty() || line.starts_with('#') {
@@ -893,20 +912,24 @@ mod win {
                     .parse()
                     .map_err(|_| format!("{}: '{line}' is not a number", path.display()))?;
                 match key.trim() {
-                    "ndiv" if (65..=82).contains(&value) => cfg.ndiv = value,
+                    "ndiv" if (60..=82).contains(&value) => cfg.ndiv = value,
                     "core_mhz" if value == 0 || (500..=1600).contains(&value) => cfg.core_mhz = value,
                     "power_w" if value == 0 || (100..=400).contains(&value) => cfg.power_w = value,
                     "max_temp" if (MIN_TEMP..=MAX_TEMP).contains(&value) => cfg.max_temp = value,
-                    "ndiv" => return Err(format!("{}: ndiv must be 65..82", path.display())),
+                    "max_mem_temp" if (MIN_TEMP..=MAX_MEM_TEMP).contains(&value) => cfg.max_mem_temp = value,
+                    "ndiv" => return Err(format!("{}: ndiv must be 60..82", path.display())),
                     "core_mhz" => return Err(format!("{}: core_mhz must be 0 or 500..1600", path.display())),
                     "power_w" => return Err(format!("{}: power_w must be 0 or 100..400", path.display())),
                     "max_temp" => return Err(format!("{}: max_temp must be {MIN_TEMP}..{MAX_TEMP}", path.display())),
+                    "max_mem_temp" => {
+                        return Err(format!("{}: max_mem_temp must be {MIN_TEMP}..{MAX_MEM_TEMP}", path.display()))
+                    }
                     other => return Err(format!("{}: unknown setting '{other}'", path.display())),
                 }
             }
             dbg(&format!(
-                "config {}: ndiv={} core_mhz={} power_w={} max_temp={}",
-                path.display(), cfg.ndiv, cfg.core_mhz, cfg.power_w, cfg.max_temp
+                "config {}: ndiv={} core_mhz={} power_w={} max_temp={} max_mem_temp={}",
+                path.display(), cfg.ndiv, cfg.core_mhz, cfg.power_w, cfg.max_temp, cfg.max_mem_temp
             ));
             Ok(cfg)
         }
@@ -920,8 +943,10 @@ mod win {
                  # power_w: board power limit in W, 0 = leave alone (V100 PCIe stock 250).\r\n\
                  power_w={}\r\n\
                  # max_temp: the optimizer's temperature limit in °C, {MIN_TEMP}..{MAX_TEMP}.\r\n\
-                 max_temp={}\r\n",
-                self.ndiv, self.core_mhz, self.power_w, self.max_temp
+                 max_temp={}\r\n\
+                 # max_mem_temp: the optimizer's HBM2 temperature limit in °C, {MIN_TEMP}..{MAX_MEM_TEMP}.\r\n\
+                 max_mem_temp={}\r\n",
+                self.ndiv, self.core_mhz, self.power_w, self.max_temp, self.max_mem_temp
             )
         }
 
@@ -1396,7 +1421,7 @@ mod win {
     const ID_CLOSE: i32 = 24;
 
     // Layout at 96 dpi.
-    const CW: i32 = 1060;
+    const CW: i32 = 1330;
     const CH: i32 = 740;
     const HEADER_H: i32 = 132;
     const STEPS_Y: i32 = 144;
@@ -1683,7 +1708,8 @@ mod win {
             }
             WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
                 let hdc = wparam as HDC;
-                SetTextColor(hdc, rgb(if lparam as HWND == child(ID_TEMP) { TEXT } else { LOG_TEXT }));
+                let lab_edit = lparam as HWND == child(ID_TEMP) || lparam as HWND == child(ID_HBM);
+                SetTextColor(hdc, rgb(if lab_edit { TEXT } else { LOG_TEXT }));
                 SetBkColor(hdc, rgb(LOG_BG));
                 GDI.get().map_or(0, |g| g.log_brush as LRESULT)
             }
@@ -1886,7 +1912,8 @@ mod win {
         text(hdc, "Tesla V100 HBM2 Unlock", rect(222, 28, CW - 16, 66), g.title, rgb(TEXT), DT_SINGLELINE | DT_LEFT);
         let sub = if u.subtitle.is_empty() { "Starting..." } else { u.subtitle.as_str() };
         text(hdc, sub, rect(224, 68, CW - 16, 92), g.sub, rgb(MUTED), DT_SINGLELINE | DT_LEFT);
-        text(hdc, "Tesla V100-PCIE-32GB", rect(224, 92, CW - 16, 114), g.sub, rgb(GOLD), DT_SINGLELINE | DT_LEFT);
+        let cards = if u.cards.is_empty() { "Tesla V100" } else { u.cards.as_str() };
+        text(hdc, cards, rect(224, 92, CW - 16, 114), g.sub, rgb(GOLD), DT_SINGLELINE | DT_LEFT);
 
         // steps
         for (i, (label, st, detail)) in u.steps.iter().enumerate() {
@@ -2006,6 +2033,7 @@ mod win {
         init_steps(78);
         let mut u = ui();
         u.subtitle = "Target 1053.0 MHz memory (NDIV 78)".into();
+        u.cards = "Tesla V100-PCIE-32GB".into();
         let details = ["elevated", "on", "running", "1 card, ECC clean", "off", "off", "1053.0 MHz", "every 30 s", "off", "passed"];
         for (i, d) in details.iter().enumerate() {
             u.steps[i].1 = if *d == "off" { St::Skip } else { St::Ok };

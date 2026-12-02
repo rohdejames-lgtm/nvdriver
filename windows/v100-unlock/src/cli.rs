@@ -9,6 +9,8 @@ usage: v100-unlock <command> [options]
 
 commands:
   status            show each Tesla V100's memory clock (read-only)
+  status --detail   also each HBM PLL's measured clock and each memory
+                    partition's PLL lock bit (a `banks` line per card)
   apply             raise the memory clock to 1053 MHz (+20%)
   apply --sprint    raise it to 1080 MHz (+23%), for short runs
   apply --ndiv N    set it to 27 MHz × N / 2, from the card's stock to
@@ -49,6 +51,8 @@ pub struct Cli {
     pub simulate: Option<usize>,
     /// Survey and report, but write nothing.
     pub dry_run: bool,
+    /// `status --detail`: per-PLL clocks and per-partition locks.
+    pub detail: bool,
 }
 
 pub fn parse(args: &[String]) -> Result<Cli, String> {
@@ -67,6 +71,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         events: false,
         simulate: None,
         dry_run: false,
+        detail: false,
     };
     while let Some(arg) = rest.next() {
         match arg.as_str() {
@@ -82,6 +87,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             // was qualified on.
             "--demo" => cli.simulate = Some(4),
             "--dry-run" => cli.dry_run = true,
+            "--detail" if command == Command::Status => cli.detail = true,
+            "--detail" => return Err("--detail goes with status".into()),
             "-h" | "--help" => cli.command = Command::Help,
             other => return Err(format!("unknown option {other:?}")),
         }
