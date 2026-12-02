@@ -870,6 +870,8 @@ struct WinRig<'a> {
     /// The memory clock the cards are at now.
     ndiv: u8,
     power_w: u32,
+    /// The card's default power limit, W.
+    power_default: u32,
     core_mhz: u32,
     trials: usize,
     /// A restore failed: stop everything.
@@ -1018,8 +1020,19 @@ impl tune::Rig for WinRig<'_> {
             tune::Phase::Baseline => self.warmup_s,
             _ => self.trial_s,
         };
+        let doing = match phase {
+            tune::Phase::Baseline => "measuring stock first".to_string(),
+            tune::Phase::Memory => "trying a higher memory clock".to_string(),
+            tune::Phase::Core => "trying a higher core clock".to_string(),
+            tune::Phase::Power if self.profile.per_watt() => format!("trying a {} W power limit for more work per watt", s.power_w),
+            tune::Phase::Power if s.power_w < self.power_default => format!("trying a {} W power limit to stay under the temperature limits", s.power_w),
+            tune::Phase::Power => format!("trying a {} W power limit for more speed", s.power_w),
+            tune::Phase::Soak => "proving the best setting holds".to_string(),
+        };
+        step(S_OPT, St::Busy, &format!("trial {}: {doing}", self.trials));
+        say(&format!("Trial {}: {doing}", self.trials));
         lab(|l| {
-            l.title = format!("Optimizing: trial {}", self.trials);
+            l.title = format!("Optimizing: trial {} · {doing}", self.trials);
             l.phase = Some(phase);
             l.lines = vec![
                 format!("Memory {} MHz  ·  NDIV {}", mhz(s.ndiv as u32), s.ndiv),
@@ -1263,6 +1276,7 @@ fn run_optimizer(g: &Gpus, opts: &Options, memory: bool) -> Result<Option<(tune:
         profile: opts.profile,
         ndiv: stock,
         power_w: power_default,
+        power_default,
         core_mhz: core_default,
         trials: 0,
         broken: None,
@@ -1349,6 +1363,48 @@ fn run_optimizer(g: &Gpus, opts: &Options, memory: bool) -> Result<Option<(tune:
             Ok(Some((out.best, limits.stock(), score, out.baseline)))
         }
     }
+}
+
+/// What the optimizer's pick changes against stock, for the log and the
+/// keep-or-stock question: settings, measured speed, power, temperatures,
+/// and LLM work per watt (tokens per watt, estimated from the measured
+/// read bandwidth and tensor speed per watt of board power).
+fn result_text(best: &tune::Trial, base: &tune::Trial, stock: tune::Setting, profile: tune::Profile) -> String {
+    let s = best.setting;
+    let per_w = |bw: f64, w: f64| if w > 0.0 { bw / w } else { 0.0 };
+    let mut t = String::new();
+    t += &format!("Tuned for: {}\n\n", profile.label());
+    t += "Settings (stock -> new):\n";
+    t += &format!("  Memory clock: {} -> {} MHz\n", mhz(stock.ndiv as u32), mhz(s.ndiv as u32));
+    t += &format!("  Core clock: {} -> {} MHz\n", stock.core_mhz, s.core_mhz);
+    t += &format!("  Power limit: {} -> {} W\n\n", stock.power_w, s.power_w);
+    t += "Measured (stock -> new):\n";
+    t += &format!("  Power drawn: {:.0} -> {:.0} W\n", base.avg_power_w, best.avg_power_w);
+    t += &format!("  Memory read: {:.0} -> {:.0} GB/s\n", base.bandwidth_gbs, best.bandwidth_gbs);
+    t += &format!("  Tensor: {:.1} -> {:.1} TFLOPS\n", base.tensor_tflops, best.tensor_tflops);
+    t += &format!(
+        "  Read per watt: {:.2} -> {:.2} GB/s per W\n",
+        per_w(base.bandwidth_gbs, base.avg_power_w),
+        per_w(best.bandwidth_gbs, best.avg_power_w)
+    );
+    t += &format!(
+        "  Hottest GPU / HBM: {} / {} -> {} / {} °C\n\n",
+        base.max_temp_c,
+        hbm_text((base.max_mem_temp_c > 0).then_some(base.max_mem_temp_c)),
+        best.max_temp_c,
+        hbm_text((best.max_mem_temp_c > 0).then_some(best.max_mem_temp_c))
+    );
+    let speed = tune::speed_for(best, base, tune::Profile::Llm);
+    let per_watt = tune::score_for(best, base, tune::Profile::Efficient);
+    t += &format!("LLM speed: {speed:.0}% of stock\n");
+    t += &format!(
+        "LLM tokens per watt (estimate): {:+.0}% vs stock\n",
+        if per_watt > 0.0 { per_watt - 100.0 } else { 0.0 }
+    );
+    if !profile.per_watt() {
+        t += &format!("AI score ({}): {:.0} (stock = 100)\n", profile.key(), tune::score_for(best, base, profile));
+    }
+    t
 }
 
 /// A trial as tube values (FP32 is not part of the AI load).

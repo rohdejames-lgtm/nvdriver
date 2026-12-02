@@ -103,7 +103,22 @@ countdown the setup carries on alone. While they run, animated tubes fill
 with the live numbers (memory bandwidth, tensor TFLOPS, FP32 TFLOPS, core
 clock, GPU and HBM2 temperature with their limit lines, power with its limit
 line), with a white mark at the "before" value. **Stop** ends either one
-safely and puts stock settings back first.
+safely and puts stock settings back first. Each optimizer trial says what it
+is trying (for example "trying a 125 W power limit for more work per watt").
+
+**With test signing off** the lab still runs, with the memory clock left at
+stock: the benchmark works, and the optimizer tunes only the core clock and
+power limit (both through NVIDIA's own driver). Efficiency is preselected,
+since the power limit is its main lever. A result is kept only until the next
+reboot and RunV100.cfg is not changed; once test signing is on, a full run
+searches again with the memory included.
+
+**When the optimizer finishes** it shows what changed against stock (memory,
+core and power settings; power drawn; memory read and tensor speed; read per
+watt; hottest GPU and HBM2) with the LLM speed and LLM tokens per watt, and
+asks: **Yes** keeps the new settings, **No** goes back to stock. The tokens
+per watt figure is an estimate from the measured read bandwidth and tensor
+speed per watt, not a count of real tokens.
 
 The right column shows every temperature sensor on the card, drawn on the
 chip. The GV100 die and the four HBM2 stacks are coloured by their readings.
@@ -162,7 +177,7 @@ driver.
   * the GPU or HBM2 going over its limit, now or where its temperature curve
     is clearly heading.
 
-  The winner is saved to `RunV100.cfg` (old file kept as `RunV100.cfg.bak`)
+  If you keep it, the winner is saved to `RunV100.cfg` (old file kept as `RunV100.cfg.bak`)
   and applied right away; later runs apply it without searching again. A
   quick search takes about 15 minutes, a Thorough one over an hour. Run it
   again after changing fans or cooling. The design, and how it compares with

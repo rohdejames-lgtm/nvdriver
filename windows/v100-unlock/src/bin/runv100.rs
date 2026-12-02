@@ -196,6 +196,16 @@ mod win {
     });
     static MAIN_HWND: AtomicUsize = AtomicUsize::new(0);
     static CHOICE: Mutex<Option<Sender<Choice>>> = Mutex::new(None);
+    /// Test signing is off, so the helper driver cannot load: this run
+    /// leaves the memory clock at stock and tunes only what NVML can set
+    /// (core application clock and power limit).
+    static NO_HELPER: AtomicBool = AtomicBool::new(false);
+    /// Why the memory overclock was left off this run, for the last banner.
+    static REBOOT_NOTE: Mutex<Option<String>> = Mutex::new(None);
+
+    fn no_helper() -> bool {
+        NO_HELPER.load(Ordering::Relaxed)
+    }
 
     const WM_APP_UPDATE: u32 = WM_APP + 1;
     const STEP_COUNT: usize = 10;
@@ -473,16 +483,27 @@ mod win {
                     None => return Err((S_SIGN, "bcdedit did not finish".into(), false)),
                 }
             } else {
-                "RunV100 needs test signing. Nothing was changed."
+                "The memory overclock needs test signing; it was left off."
             };
-            for i in S_DRIVER..STEP_COUNT {
-                step(i, St::Skip, "");
-            }
-            lab_off("The benchmark and optimizer need the helper driver, so they wait for test signing.");
-            banner(BannerKind::Info, "Reboot needed", msg);
-            return Err((usize::MAX, String::new(), false));
+            // The benchmark and the core/power optimizer need only NVIDIA's
+            // own driver: offer them with the memory at stock.
+            NO_HELPER.store(true, Ordering::Relaxed);
+            say(&format!("{msg} Until then the memory clock stays at stock; the benchmark and the"));
+            say("optimizer still run and tune the core clock and power limit (Efficiency suits this best).");
+            REBOOT_NOTE.lock().unwrap_or_else(|e| e.into_inner()).replace(msg.to_string());
+            lab(|l| {
+                l.profile = tune::Profile::Efficient;
+                l.note = "Test signing is off, so the memory clock stays at stock. The benchmark and the \
+                          optimizer still run: they tune the core clock and power limit. Efficiency is preselected."
+                    .into();
+            });
+            update(|u| {
+                u.subtitle = "Memory stays at stock: test signing is off".into();
+                u.steps[S_CLOCK].0 = "Core clock and power (memory at stock)".into();
+            });
+        } else {
+            step(S_SIGN, St::Ok, "on");
         }
-        step(S_SIGN, St::Ok, "on");
 
         // -- trip flag from an earlier watchdog run
         if let Some(why) = tripped() {
@@ -501,12 +522,16 @@ mod win {
         }
 
         // -- helper driver
-        step(S_DRIVER, St::Busy, "installing");
-        install_driver().map_err(|e| {
-            lab_off("Nothing was run.");
-            (S_DRIVER, e, false)
-        })?;
-        step(S_DRIVER, St::Ok, "running");
+        if no_helper() {
+            step(S_DRIVER, St::Skip, "needs test signing");
+        } else {
+            step(S_DRIVER, St::Busy, "installing");
+            install_driver().map_err(|e| {
+                lab_off("Nothing was run.");
+                (S_DRIVER, e, false)
+            })?;
+            step(S_DRIVER, St::Ok, "running");
+        }
 
         // -- V100s and ECC
         step(S_ECC, St::Busy, "");
@@ -542,7 +567,9 @@ mod win {
             }
         }
         step(S_ECC, St::Ok, &format!("{} card{}, ECC clean", gpus.len(), if gpus.len() == 1 { "" } else { "s" }));
-        read_banks();
+        if !no_helper() {
+            read_banks();
+        }
 
         // -- start options (the countdown has usually run out by now)
         if !ui().lab.started {
@@ -550,6 +577,9 @@ mod win {
         }
         let opts = wait_for_start();
         let mut cfg = cfg.clone();
+        if no_helper() {
+            cfg.ndiv = stock_ndiv() as u32; // no memory change without the helper
+        }
         let lab_gpus = if opts.bench || opts.optimize {
             match open_gpus() {
                 Ok(g) => Some(g),
@@ -587,24 +617,57 @@ mod win {
         match &lab_gpus {
             Some(g) if opts.optimize && !stop_requested() => {
                 step(S_OPT, St::Busy, &format!("max {} / {} °C", opts.max_temp, opts.max_mem_temp));
-                match run_optimizer(g, &opts, true) {
-                    Ok(Some((best, stock, score, _))) => {
+                match run_optimizer(g, &opts, !no_helper()) {
+                    Ok(Some((best, stock, score, base))) => {
                         let s = best.setting;
-                        cfg.ndiv = s.ndiv as u32;
-                        cfg.core_mhz = if s.core_mhz == stock.core_mhz { 0 } else { s.core_mhz };
-                        cfg.power_w = if s.power_w == stock.power_w { 0 } else { s.power_w };
-                        cfg.max_temp = opts.max_temp;
-                        cfg.max_mem_temp = opts.max_mem_temp;
-                        cfg.profile = opts.profile;
-                        match cfg.save() {
-                            Ok(path) => say(&format!("Saved to {path} (the old file is RunV100.cfg.bak)")),
-                            Err(e) => say(&format!("Could not save RunV100.cfg ({e}); using the result for this run only")),
+                        let changes = result_text(&best, &base, stock, opts.profile);
+                        say("Result:");
+                        say(&changes);
+                        let keep = if s == stock {
+                            say("Nothing beat stock, so the card stays at stock.");
+                            false
+                        } else {
+                            lab(|l| l.title = "Done: keep the new settings or go back to stock?".into());
+                            ask(&format!(
+                                "{changes}\nKeep the new settings?\n\nYes: keep them{}.\nNo: go back to stock.",
+                                if no_helper() { " until the next reboot" } else { " (saved to RunV100.cfg)" }
+                            ))
+                        };
+                        if !keep {
+                            if s != stock {
+                                say("Going back to stock, as chosen. RunV100.cfg is unchanged.");
+                            }
+                            cfg.ndiv = stock_ndiv() as u32;
+                            cfg.core_mhz = 0;
+                            cfg.power_w = 0;
+                            step(S_OPT, St::Ok, if s == stock { "stock is best" } else { "kept stock (your choice)" });
+                            update(|u| {
+                                u.steps[S_CLOCK].0 = clock_label(cfg.ndiv);
+                                u.subtitle = "Stock settings".into();
+                            });
+                        } else {
+                            cfg.ndiv = s.ndiv as u32;
+                            cfg.core_mhz = if s.core_mhz == stock.core_mhz { 0 } else { s.core_mhz };
+                            cfg.power_w = if s.power_w == stock.power_w { 0 } else { s.power_w };
+                            cfg.max_temp = opts.max_temp;
+                            cfg.max_mem_temp = opts.max_mem_temp;
+                            cfg.profile = opts.profile;
+                            if no_helper() {
+                                // found with the memory at stock: a later full run (with
+                                // test signing) searches again with the memory included
+                                say("Applied for this session only (until reboot); RunV100.cfg is unchanged.");
+                            } else {
+                                match cfg.save() {
+                                    Ok(path) => say(&format!("Saved to {path} (the old file is RunV100.cfg.bak)")),
+                                    Err(e) => say(&format!("Could not save RunV100.cfg ({e}); using the result for this run only")),
+                                }
+                            }
+                            step(S_OPT, St::Ok, &if opts.profile.per_watt() { format!("work per watt {score:.0}%") } else { format!("AI score {score:.0}") });
+                            update(|u| {
+                                u.steps[S_CLOCK].0 = clock_label(cfg.ndiv);
+                                u.subtitle = format!("Optimized: {}", setting_text(&s));
+                            });
                         }
-                        step(S_OPT, St::Ok, &if opts.profile.per_watt() { format!("work per watt {score:.0}%") } else { format!("AI score {score:.0}") });
-                        update(|u| {
-                            u.steps[S_CLOCK].0 = clock_label(cfg.ndiv);
-                            u.subtitle = format!("Optimized: {}", setting_text(&s));
-                        });
                     }
                     Ok(None) => step(S_OPT, St::Skip, "stopped"),
                     Err(e) if e.starts_with(TOO_HOT_AT_STOCK) => {
@@ -669,12 +732,16 @@ mod win {
             }
         }
         step(S_CLOCK, St::Ok, &format!("{} MHz", mhz(ndiv)));
-        read_banks();
 
-        // -- watchdog
-        step(S_WATCH, St::Busy, "");
-        start_watchdog(ndiv, &baseline).map_err(|e| (S_WATCH, format!("the watchdog did not start: {e}"), true))?;
-        step(S_WATCH, St::Ok, "every 30 s");
+        // -- watchdog (it guards the memory overclock, which needs the helper)
+        if no_helper() {
+            step(S_WATCH, St::Skip, "memory at stock");
+        } else {
+            read_banks();
+            step(S_WATCH, St::Busy, "");
+            start_watchdog(ndiv, &baseline).map_err(|e| (S_WATCH, format!("the watchdog did not start: {e}"), true))?;
+            step(S_WATCH, St::Ok, "every 30 s");
+        }
 
         // -- benchmark after
         let mut bench_line = String::new();
@@ -724,6 +791,23 @@ mod win {
 
         // -- final check
         step(S_CHECK, St::Busy, "");
+        if no_helper() {
+            for (id, before) in &baseline {
+                match read_ecc(id) {
+                    Some(now) if now.corrected > before.corrected || now.uncorrected > 0 || now.pending => {
+                        return Err((S_CHECK, format!("new ECC errors on {id}"), true));
+                    }
+                    Some(_) => {}
+                    None => return Err((S_CHECK, format!("cannot read the ECC counters of {id}"), true)),
+                }
+            }
+            step(S_CHECK, St::Ok, "ECC clean");
+            let note = REBOOT_NOTE.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
+            let bench_line = if bench_line.is_empty() { String::new() } else { format!("\n{bench_line}") };
+            return Ok(format!(
+                "Memory at stock (test signing is off). ECC clean.{bench_line}\n{note}\nCore clock and power last until reboot. Safe to close this window."
+            ));
+        }
         let summary = final_check(Some(ndiv), &baseline).map_err(|e| (S_CHECK, e, true))?;
         step(S_CHECK, St::Ok, "passed");
         let bench_line = if bench_line.is_empty() { String::new() } else { format!("\n{bench_line}") };
@@ -792,7 +876,11 @@ mod win {
         }
         say(&format!("FAILED: {why}"));
         let mut text = why.to_string();
-        if applied {
+        if applied && no_helper() {
+            say("Putting the core clock and power limit back to default...");
+            reset_board_knobs();
+            text.push_str("\nThe core clock and power limit were put back to default.");
+        } else if applied {
             say("Putting stock clocks back...");
             stop_watchdog();
             let code = restore_with_retries(&mut |line| say(line));
