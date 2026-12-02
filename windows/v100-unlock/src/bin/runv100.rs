@@ -200,6 +200,8 @@ mod win {
     /// leaves the memory clock at stock and tunes only what NVML can set
     /// (core application clock and power limit).
     static NO_HELPER: AtomicBool = AtomicBool::new(false);
+    /// A yes/no question is open: the lab's start countdown pauses.
+    static ASKING: AtomicBool = AtomicBool::new(false);
     /// Why the memory overclock was left off this run, for the last banner.
     static REBOOT_NOTE: Mutex<Option<String>> = Mutex::new(None);
 
@@ -314,7 +316,9 @@ mod win {
     fn ask(question: &str) -> bool {
         dbg(&format!("ask: {question}"));
         let (text, title) = (wide(question), wide("RunV100"));
+        ASKING.store(true, Ordering::Relaxed); // the lab countdown waits for the answer
         let answer = unsafe { MessageBoxW(hwnd(), text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONQUESTION) };
+        ASKING.store(false, Ordering::Relaxed);
         dbg(&format!("answer: {}", if answer == IDYES { "yes" } else { "no" }));
         answer == IDYES
     }
@@ -496,8 +500,10 @@ mod win {
             REBOOT_NOTE.lock().unwrap_or_else(|e| e.into_inner()).replace(msg.to_string());
             lab(|l| {
                 if !l.started {
-                    // still choosing: suggest the profile that suits this run
+                    // still choosing: suggest the profile that suits this run,
+                    // and wait for Start instead of starting with everything off
                     l.profile = tune::Profile::Efficient;
+                    l.countdown = -1;
                     l.note = "Test signing is off, so the memory clock stays at stock. The benchmark and the \
                               optimizer can still run: they tune the core clock and power limit. Efficiency is preselected."
                         .into();

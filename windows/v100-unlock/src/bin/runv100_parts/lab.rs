@@ -1652,6 +1652,8 @@ fn lab_timer(hwnd: HWND, id: usize) {
             let mut u = ui();
             if u.lab.mode != LabMode::Options || u.lab.started {
                 true
+            } else if ASKING.load(Ordering::Relaxed) {
+                false // a question is open: wait for the answer
             } else if u.lab.countdown > 0 {
                 u.lab.countdown -= 1;
                 u.lab.countdown == 0
