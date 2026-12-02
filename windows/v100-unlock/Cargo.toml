@@ -1,0 +1,24 @@
+[package]
+name = "v100-unlock"
+version = "0.1.2-win1"
+edition = "2021"
+description = "Live HBM2 memory overclock for NVIDIA Tesla V100 (GV100): no VBIOS flash, no reboot. Linux and Windows."
+license = "MIT"
+repository = "https://github.com/FBR-ROM/FBR-RAM-Downloader"
+publish = false
+
+# Standalone: not part of the nvdriver kernel workspace at the repository root.
+[workspace]
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+] }
