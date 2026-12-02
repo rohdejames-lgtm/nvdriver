@@ -80,21 +80,39 @@ Double-click it again at any time to see the verified clock, and to use
 Settings are in `RunV100.cfg`, created next to the exe on first run:
 
 ```
-ndiv=78        # 65..82, see the table above (65 = stock)
-core_mhz=0     # 0 = leave the core alone; up to 1380 (NVIDIA's own limit)
-power_w=0      # 0 = leave the power limit alone; otherwise watts
-max_temp=83    # the optimizer's temperature limit, 60..87 °C
+ndiv=78           # 60..82, see the table above (a value at or under the card's own stock leaves memory alone)
+core_mhz=0        # 0 = leave the core alone; up to 1380 (NVIDIA's own limit)
+power_w=0         # 0 = leave the power limit alone; otherwise watts
+max_temp=83       # the optimizer's GPU temperature limit, 60..87 °C
+max_mem_temp=85   # the optimizer's HBM2 temperature limit, 60..95 °C (kept 3 °C under the card's own maximum)
+profile=balanced  # what the optimizer tunes for: llm, balanced or training
 ```
+
+RunV100 reads each card's PCI ID, so the memory walk starts at that card's
+own stock clock: 810 MHz for the V100 FHHL, 877.5 MHz for most V100s, and
+1107 MHz for the V100S (which already ships at the top of the ladder, so only
+its core clock and power are tuned). SXM2, FHHL and V100S detection is not yet
+tested on those cards.
 
 ### Performance lab: benchmark and optimizer (optional)
 
-The right side of the window offers two switches, both **off by default**,
-and a max temperature (83 °C by default). Press **Start**, or leave it: after
-a 10 s countdown it carries on with the setup only. While they run,
-animated tubes fill with the live numbers (memory bandwidth, tensor TFLOPS,
-FP32 TFLOPS, core clock, temperature with the limit line, power with the
-limit line), with a white mark at the "before" value. **Stop** ends either
-one safely and puts stock settings back first.
+The middle column offers three switches, all **off by default**: benchmark,
+optimizer, and Thorough. Below them are what to tune for and two temperature
+limits (GPU 83 °C, HBM2 85 °C). Press **Start**, or leave it: after a 10 s
+countdown the setup carries on alone. While they run, animated tubes fill
+with the live numbers (memory bandwidth, tensor TFLOPS, FP32 TFLOPS, core
+clock, GPU and HBM2 temperature with their limit lines, power with its limit
+line), with a white mark at the "before" value. **Stop** ends either one
+safely and puts stock settings back first.
+
+The right column shows every temperature sensor on the card, drawn on the
+chip. The GV100 die and the four HBM2 stacks are coloured by their readings.
+Sensors the card has but NVIDIA's driver does not report (the die hotspot,
+each stack separately, the power stages) are listed and marked n/a. The
+panel also shows NVIDIA's slowdown, shutdown and HBM limits, the peaks of
+this run, and the **memory banks**: the measured clock of all 8 HBM2 PLLs
+and the PLL lock of all 16 memory partitions, read through the helper
+driver.
 
 * **Benchmark before and after** measures at stock, then again at the new
   clocks: HBM2 bandwidth (device-to-device copies), FP16 tensor-core matrix
@@ -102,28 +120,54 @@ one safely and puts stock settings back first.
   gain. The kernels are PTX compiled by NVIDIA's driver, so no CUDA toolkit
   is needed. A wrong tensor result at the new clocks counts as a failure and
   puts stock clocks back.
-* **Optimize for AI** looks for the fastest settings your cooling can hold.
-  It never starts high: it measures stock first, then walks up one notch at a
-  time, one knob at a time:
-  1. memory clock (NDIV 65, 69, 72, 75, 78, 80, 82),
-  2. core application clock (NVIDIA's supported clocks above the default),
-  3. power limit: lower in 25 W steps if heat stopped the core walk (often
-     faster overall on air), or higher if the card allows more than default,
-  4. a 2-minute soak of the winner, stepping down until a soak passes.
+* **Optimize for AI** looks for the fastest settings your cooling can hold,
+  for the work you choose:
+  * *LLMs*: chat and text generation. The score is 75% memory bandwidth,
+    because each new token reads every weight once.
+  * *Balanced*: 50/50.
+  * *Training and image generation*: 75% tensor throughput.
 
-  Every trial is 25 s of an AI-style load (big copies plus tensor-core math)
-  and is rejected on any of: going over the max temperature, a single wrong
-  bit in the copied data or the tensor results, a new ECC error, or a clock
-  that did not take. After a memory error it also steps back one more notch
-  as daily headroom. "Fastest" is the **AI score**: the geometric mean of
-  memory bandwidth (token generation is bandwidth-bound) and tensor
-  throughput (prompt processing and training), 100 = stock. The winner is
-  saved to `RunV100.cfg` (old file kept as `RunV100.cfg.bak`) and applied
-  right away; later runs apply it without searching again. A full search
-  takes about 10 minutes. Run it again after changing fans or cooling.
+  It never starts high. It heat-soaks the card at stock until the
+  temperatures level off, then walks up one knob at a time:
+  1. memory clock up the ladder (NDIV 65, 69, 72, 75, 78, 80, 82), then one
+     13.5 MHz step at a time into the gap below the first failure to find the
+     exact edge, keeping one step of headroom after a memory error;
+  2. core application clock (NVIDIA's supported clocks above the default);
+  3. power limit: lower in 25 W steps if heat stopped the core walk (often
+     faster overall on air), or higher if the card allows more than default;
+  4. the pick: the fastest setting, or a cheaper one (less power, then lower
+     clocks) if it is within 1% of it;
+  5. a soak of the pick (2 minutes, 20 in Thorough mode), stepping down until
+     a soak passes.
+
+  A card that runs over the limit even at stock does not stop the search:
+  the power limit steps down until it fits, and the search starts from
+  there.
+
+  Each trial (25 s, 2 minutes in Thorough mode) runs an AI-shaped load in
+  rounds. It writes a fresh pattern over 80% of the card's memory, reads it
+  all back while checking every word on the GPU (that read is the bandwidth
+  number), then runs tensor-core math whose results are all checked. A trial
+  fails on any of:
+  * a wrong word or tensor result,
+  * a new ECC error,
+  * an HBM2 PLL that backed off or a memory partition that lost its lock
+    when re-read after the load,
+  * NVIDIA's own thermal or hardware slowdown kicking in,
+  * the GPU or HBM2 going over its limit, now or where its temperature curve
+    is clearly heading.
+
+  The winner is saved to `RunV100.cfg` (old file kept as `RunV100.cfg.bak`)
+  and applied right away; later runs apply it without searching again. A
+  quick search takes about 15 minutes, a Thorough one over an hour. Run it
+  again after changing fans or cooling. The design, and how it compares with
+  other tuning tools, is in [OPTIMIZER.md](OPTIMIZER.md).
 
 `RunV100.exe --bench result.txt` runs only the stock benchmark and writes the
-numbers to a file; it changes nothing.
+numbers to a file. `RunV100.exe --load result.txt [seconds]` runs the
+optimizer's load at the current settings until the temperatures level off
+(or the time runs out) and writes the memory-test result, bandwidth and the
+temperature trace. Neither changes any setting.
 
 Notes:
 

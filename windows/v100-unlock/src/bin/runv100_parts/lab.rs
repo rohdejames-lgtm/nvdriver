@@ -946,7 +946,7 @@ impl tune::Rig for WinRig<'_> {
                 } else if phase == tune::Phase::Baseline {
                     format!("Heat soak at stock: runs until the temperatures level off (up to {})", duration_text(seconds))
                 } else {
-                    format!("AI load: copies + tensor math, checked, {}", duration_text(seconds))
+                    format!("AI load: memory test over most of the HBM2 + tensor math, every word checked, {}", duration_text(seconds))
                 },
             ];
             l.clock = None;
@@ -2093,7 +2093,7 @@ fn demo_lab(mode: &str, u: &mut Ui) {
             l.lines = vec![
                 "Memory 1053.0 MHz  ·  NDIV 78".into(),
                 "Core 1290 MHz  ·  power limit 250 W".into(),
-                "AI load: copies + tensor math, checked, 25 s".into(),
+                "AI load: memory test over most of the HBM2 + tensor math, every word checked, 25 s".into(),
             ];
             l.clock = Some((Instant::now() - Duration::from_secs(11), Duration::from_secs(25)));
             l.before = [Some(742.0), Some(91.3), None, Some(1230.0), Some(66.0), Some(63.0), Some(221.0)];
