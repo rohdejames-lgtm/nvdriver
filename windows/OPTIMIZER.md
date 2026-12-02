@@ -34,8 +34,24 @@ on any of this.
 | LLMs: chat and text generation | 0.75 | Generating each token reads every weight once. Decode is a memory-read stream, and published measurements show it barely moves with core clock. Prompt processing is the compute-bound remainder. |
 | Balanced | 0.50 | Both. |
 | Training and image generation | 0.25 | Large matrix multiplies on the tensor cores dominate. Memory still matters for activations and optimizer state. |
+| Efficiency: LLM work per watt | 0.75, then ÷ power | See below. |
 
 A weighted geometric mean is unit-free: +10% on either axis counts in proportion to its weight. A setting that trades a little tensor speed (the HBM overclock takes some of the power budget) for a lot of bandwidth is judged correctly for the workload.
+
+### The efficiency profile: most work per watt
+
+For a card that serves an LLM all day, or one held back by heat, energy per token matters more than the last few percent of speed. The efficiency profile scores
+
+`score = 100 × (LLM speed / stock) ÷ (average board power / stock's)`
+
+which is tokens per joule relative to stock. It uses the LLM speed blend and the LLM load mix. Two rules keep it honest:
+
+- **Speed floor.** Below 90% of stock speed the score is scaled down by the shortfall (80% speed counts as 80/90 of its work per watt), so it does not win by simply running slowly.
+- **Measured power, not the limit.** It divides by the power the card actually drew. On the memory-heavy LLM load a V100 PCIe draws about 150 W of its 250 W limit, so the power walk starts one step under the draw, not under the limit.
+
+The search changes in two places. The core walk stops at the first higher clock that costs more watts than it returns. The power phase walks the limit down 25 W at a time, as far as 100 W, while each step does more work per watt. The memory walk is unchanged: more HBM bandwidth for a few watts usually pays. The pick and the soak work as for the other profiles.
+
+This profile also runs cooler, which matters on a passively cooled card whose HBM2 is near its limit at stock.
 
 ### Each trial's workload and checks
 
@@ -97,7 +113,7 @@ Nothing we found searches HBM clock, core clock and power limit together on a V1
 
 | Tool | Tunes | Search | Stability check | AI-aware | V100 |
 |---|---|---|---|---|---|
-| **RunV100** | HBM clock, core application clock, power limit | Stock-up walk, exact memory edge with headroom, predicted temperatures, cheapest-of-fastest pick, soak | Every memory word over 80% of the memory, exact tensor results, ECC, PLL back-off, throttle reasons | Yes: LLM / balanced / training scores | Yes, Windows, NVIDIA's own 582 driver |
+| **RunV100** | HBM clock, core application clock, power limit | Stock-up walk, exact memory edge with headroom, predicted temperatures, cheapest-of-fastest pick, soak | Every memory word over 80% of the memory, exact tensor results, ECC, PLL back-off, throttle reasons | Yes: LLM / balanced / training scores, and work per watt | Yes, Windows, NVIDIA's own 582 driver |
 | NVIDIA OC Scanner (Afterburner, GPU Tweak, Precision X1) | Core V/F curve offset | Driver scanner | NVIDIA's test load | No | GeForce only; Tesla/TCC not supported as far as we can find; no memory |
 | nvidia-smi / NVML | Application clocks, locked clocks, power | None (manual) | None | No | Memory clock locked |
 | NVIDIA DCGM | Nothing (diagnostics; power profiles are Blackwell+) | None | Strongest diagnostics: stress, memtest, XID, ECC, performance consistency | Partly | Linux only |
@@ -111,7 +127,7 @@ Nothing we found searches HBM clock, core clock and power limit together on a V1
 - **Zeus/Perseus profile the user's real job** and can optimize energy, not just speed. RunV100 tunes against a proxy load. The profiles bring the proxy close to real use, but they are not the user's own model. Idea for later: time a llama.cpp or PyTorch step per candidate.
 - **DCGM diagnostics are broader and longer** (XID events, performance consistency, 10-minute memtests). RunV100's checks cover the same failure classes that matter for a memory overclock (wrong data, ECC, PLL back-off, throttling), and Thorough mode soaks for 20 minutes. DCGM is Linux-only, so it doesn't apply where RunV100 runs.
 - **Separate prefill and decode clocks** (research such as GreenLLM) beat any single setting for LLM serving. One Windows setting can't switch per phase. The LLM profile is the best single compromise.
-- **Energy objectives.** RunV100 maximizes speed. Its cheapest-of-fastest rule takes the free efficiency (same speed, less power), but it doesn't trade speed for energy. A "most tokens per watt" profile would be a small addition.
+- **Energy objectives.** The efficiency profile maximizes work per watt on the proxy load, with a 90% speed floor. Zeus optimizes the energy of the user's own job and lets the user set the trade-off; RunV100's trade-off is fixed.
 
 ### Risks we track
 
@@ -132,3 +148,4 @@ Nothing we found searches HBM clock, core clock and power limit together on a V1
   - On this card's current cooling, sustained memory-heavy AI work keeps the HBM2 near NVIDIA's own 85 °C maximum even at stock. The optimizer therefore treats it as too hot at stock: power steps start under the 151 W the card actually drew, and if nothing fits, the run stays at stock and says that the HBM needs more airflow.
   - The HBM overclock itself was not tried on this card.
 - **Not yet run on hardware:** the optimizer's raised clocks, because Windows test signing is off on the test PC, so the helper driver cannot load. SXM2, FHHL and V100S detection follows the PCI ID table but has not been tried on those cards.
+- **The efficiency profile** is checked offline only (unit tests with a simulated card whose power follows its clocks). It has not run on hardware.

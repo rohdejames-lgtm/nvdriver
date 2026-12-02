@@ -1163,7 +1163,11 @@ fn run_optimizer(g: &Gpus, opts: &Options) -> Result<Option<(tune::Trial, tune::
         l.limit[T_HBM] = Some(temps.hbm as f64);
         l.limit[T_POWER] = Some(power_default as f64);
         l.full[T_POWER] = (power_max as f64).max(TUBE_FULL[T_POWER]);
-        l.score_label = format!("best, % of stock · {}", opts.profile.key());
+        l.score_label = if opts.profile.per_watt() {
+            "best work per watt, % of stock".into()
+        } else {
+            format!("best, % of stock · {}", opts.profile.key())
+        };
     });
     let (trial_s, soak_s) = if opts.thorough { (THOROUGH_TRIAL_S, THOROUGH_SOAK_S) } else { (TRIAL_S, SOAK_S) };
     let mut rig = WinRig {
@@ -1232,8 +1236,18 @@ fn run_optimizer(g: &Gpus, opts: &Options) -> Result<Option<(tune::Trial, tune::
         }
         Ok(out) => {
             let score = limits.score(&out.best, &out.baseline);
+            let what = if opts.profile.per_watt() {
+                format!(
+                    "work per watt {score:.0}% of stock, at {:.0}% of stock's LLM speed and {:.0} W (stock {:.0} W)",
+                    tune::speed_for(&out.best, &out.baseline, opts.profile),
+                    out.best.avg_power_w,
+                    out.baseline.avg_power_w
+                )
+            } else {
+                format!("AI score {score:.0} (stock = 100)")
+            };
             say(&format!(
-                "Best: {} -> AI score {score:.0} (stock = 100), hottest GPU {} °C, HBM {}, {} trials",
+                "Best: {} -> {what}, hottest GPU {} °C, HBM {}, {} trials",
                 setting_text(&out.best.setting),
                 out.best.max_temp_c,
                 hbm_text((out.best.max_mem_temp_c > 0).then_some(out.best.max_mem_temp_c)),

@@ -19,6 +19,8 @@
 //! 3. Power: if the core walk was stopped by heat, lower power limits are
 //!    tried at the next core clock (less heat, often more net speed). If it
 //!    was not, and the card allows a higher limit, higher limits are tried.
+//!    The efficiency profile instead walks the limit down from the power the
+//!    card drew, while each step does more work per watt.
 //! 4. Pick: the fastest setting, except that among settings within
 //!    [`EFFICIENT_WITHIN`] points of it the one with the least power, then
 //!    the lowest memory clock, then the lowest core clock wins: the same
@@ -30,7 +32,9 @@
 //! geometric mean of memory bandwidth (LLM token generation reads every
 //! weight once per token, so it is bandwidth-bound) and FP16 tensor
 //! throughput (prompt processing, training and image generation are
-//! compute-bound), relative to stock: see [`Profile`].
+//! compute-bound), relative to stock: see [`Profile`]. The efficiency
+//! profile divides that speed by the board power the trial drew, so it
+//! scores work per watt (tokens per joule for LLM serving) instead.
 //!
 //! A trial's temperature verdict is judged on where the temperature is
 //! heading, not only on the hottest reading of a short run: see [`settle`].
@@ -108,16 +112,21 @@ pub enum Profile {
     /// Training, fine-tuning, image and video generation: large matrix
     /// multiplies on the tensor cores dominate.
     Training,
+    /// The most LLM work per watt: the LLM speed blend divided by the board
+    /// power drawn, for cards that run all day or are held back by heat.
+    /// Speed below [`EFFICIENT_MIN_SPEED`] of stock is penalised, so it
+    /// does not win by simply running slowly.
+    Efficient,
 }
 
 impl Profile {
-    pub const ALL: [Profile; 3] = [Profile::Llm, Profile::Balanced, Profile::Training];
+    pub const ALL: [Profile; 4] = [Profile::Llm, Profile::Balanced, Profile::Training, Profile::Efficient];
 
     /// The share of the score that memory bandwidth carries; the rest is
     /// tensor throughput.
     pub fn bandwidth_weight(self) -> f64 {
         match self {
-            Profile::Llm => 0.75,
+            Profile::Llm | Profile::Efficient => 0.75,
             Profile::Balanced => 0.5,
             Profile::Training => 0.25,
         }
@@ -129,6 +138,7 @@ impl Profile {
             Profile::Llm => "llm",
             Profile::Balanced => "balanced",
             Profile::Training => "training",
+            Profile::Efficient => "efficient",
         }
     }
 
@@ -141,6 +151,7 @@ impl Profile {
             Profile::Llm => "LLMs: chat and text generation",
             Profile::Balanced => "Balanced: LLMs and training",
             Profile::Training => "Training and image generation",
+            Profile::Efficient => "Efficiency: LLM work per watt",
         }
     }
 
@@ -148,8 +159,14 @@ impl Profile {
         match self {
             Profile::Llm => Profile::Balanced,
             Profile::Balanced => Profile::Training,
-            Profile::Training => Profile::Llm,
+            Profile::Training => Profile::Efficient,
+            Profile::Efficient => Profile::Llm,
         }
+    }
+
+    /// Scores work per watt rather than speed.
+    pub fn per_watt(self) -> bool {
+        self == Profile::Efficient
     }
 }
 
@@ -178,6 +195,11 @@ pub const NOISE: f64 = 0.5;
 /// Settings this close to the fastest (score points, about 1%) count as
 /// equally fast, and the cheapest of them is kept.
 pub const EFFICIENT_WITHIN: f64 = 1.0;
+/// The efficiency profile's speed floor, as a share of stock speed: below
+/// it the work-per-watt score is scaled down by the shortfall.
+pub const EFFICIENT_MIN_SPEED: f64 = 0.9;
+/// The most power steps the efficiency profile walks down.
+pub const EFFICIENT_POWER_STEPS: u32 = 8;
 
 impl Limits {
     /// The HBM NDIV ladder used by the optimizer.
@@ -215,7 +237,27 @@ pub fn score(t: &Trial, base: &Trial) -> f64 {
 /// AI score of `t` relative to `base` for `profile`: 100 = stock. A
 /// weighted geometric mean, so a 10% gain in either counts in proportion
 /// to its weight whatever the units.
+///
+/// For [`Profile::Efficient`] it is work per watt instead: the LLM speed
+/// blend divided by the average board power, relative to stock's, scaled
+/// down when speed falls under [`EFFICIENT_MIN_SPEED`] of stock.
 pub fn score_for(t: &Trial, base: &Trial, profile: Profile) -> f64 {
+    let speed = speed_for(t, base, profile);
+    if !profile.per_watt() {
+        return speed;
+    }
+    if t.avg_power_w <= 0.0 || base.avg_power_w <= 0.0 {
+        return 0.0;
+    }
+    let ratio = speed / 100.0;
+    let per_watt = ratio / (t.avg_power_w / base.avg_power_w);
+    let floor = if ratio < EFFICIENT_MIN_SPEED { ratio / EFFICIENT_MIN_SPEED } else { 1.0 };
+    100.0 * per_watt * floor
+}
+
+/// Speed of `t` relative to `base` for `profile` (the efficiency profile
+/// uses the LLM blend): 100 = stock.
+pub fn speed_for(t: &Trial, base: &Trial, profile: Profile) -> f64 {
     weighted(t.bandwidth_gbs, t.tensor_tflops, base.bandwidth_gbs, base.tensor_tflops, profile)
 }
 
@@ -398,6 +440,8 @@ pub fn optimize(
                 eligible.push(t);
                 if better(&t, &best) {
                     best = t;
+                } else if limits.profile.per_watt() {
+                    break; // a higher clock that costs more than it gives
                 }
             }
             Verdict::Stopped => return done(best, trials, true),
@@ -410,7 +454,31 @@ pub fn optimize(
     }
 
     // 3. power
-    if let Some(core) = too_hot_at {
+    if limits.profile.per_watt() {
+        // down from the power the best setting drew, while each step does
+        // more work per watt (a limit above the draw changes nothing)
+        let drawn = (best.avg_power_w.max(0.0) as u32 / POWER_STEP_W + 1) * POWER_STEP_W;
+        let mut power = best.setting.power_w.min(drawn);
+        for _ in 0..EFFICIENT_POWER_STEPS {
+            if power < limits.power_min_w + POWER_STEP_W {
+                break;
+            }
+            power -= POWER_STEP_W;
+            let t = run(rig, Setting { power_w: power, ..best.setting }, Phase::Power, &mut trials, Some(&reference));
+            match t.verdict {
+                Verdict::Pass => {
+                    eligible.push(t);
+                    if better(&t, &best) {
+                        best = t;
+                    } else {
+                        break; // past the most efficient limit
+                    }
+                }
+                Verdict::Stopped => return done(best, trials, true),
+                _ => break,
+            }
+        }
+    } else if let Some(core) = too_hot_at {
         let mut power = best.setting.power_w;
         for _ in 0..POWER_STEPS {
             power = power.saturating_sub(POWER_STEP_W);
@@ -537,6 +605,9 @@ mod tests {
         log: Vec<(Setting, Phase)>,
         stop_after: Option<usize>,
         soak_fails: usize,
+        /// Draws power by its clocks (as a memory-heavy load does, under
+        /// the limit) instead of always sitting at the limit.
+        draws: bool,
     }
 
     impl Fake {
@@ -549,6 +620,7 @@ mod tests {
                 log: Vec::new(),
                 stop_after: None,
                 soak_fails: 0,
+                draws: false,
             }
         }
     }
@@ -556,7 +628,14 @@ mod tests {
     impl Rig for Fake {
         fn trial(&mut self, s: Setting, phase: Phase) -> Trial {
             self.log.push((s, phase));
-            let core = (s.core_mhz as f64).min(1230.0 + (s.power_w as f64 - 175.0) * 3.0);
+            let mem_w = s.ndiv as f64 - 65.0;
+            let core = if self.draws {
+                // draw = 100 W + 0.25 W/MHz over 1000 MHz + 1 W per NDIV
+                (s.core_mhz as f64).min(1000.0 + (s.power_w as f64 - 100.0 - mem_w) / 0.25)
+            } else {
+                (s.core_mhz as f64).min(1230.0 + (s.power_w as f64 - 175.0) * 3.0)
+            };
+            let avg_power_w = if self.draws { 100.0 + (core - 1000.0) * 0.25 + mem_w } else { s.power_w as f64 };
             let temp = (60.0 + (core - 1230.0) * self.heat_per_mhz * 3.0 + (s.ndiv as f64 - 65.0) * 0.3
                 + (s.power_w as f64 - 250.0) * 0.1) as u32;
             let mut verdict = if s.ndiv > self.errors_above_ndiv || s.core_mhz > self.errors_above_core {
@@ -582,7 +661,7 @@ mod tests {
                 max_mem_temp_c: 0,
                 settle_temp_c: temp,
                 settle_mem_temp_c: 0,
-                avg_power_w: s.power_w as f64,
+                avg_power_w,
                 avg_core_mhz: core,
             }
         }
@@ -768,7 +847,69 @@ mod tests {
         assert!((score_for(&base, &base, Profile::Llm) - 100.0).abs() < 1e-9);
         assert!((bal - 100.0 * (1.2f64 * (88.0 / 90.0)).sqrt()).abs() < 1e-9);
         assert_eq!(Profile::from_key(" LLM "), Some(Profile::Llm));
-        assert_eq!(Profile::Training.next(), Profile::Llm);
+        assert_eq!(Profile::Efficient.next(), Profile::Llm);
+    }
+
+    fn trial(bw: f64, tc: f64, power: f64) -> Trial {
+        Trial {
+            setting: Setting { ndiv: 65, core_mhz: 1230, power_w: 250 },
+            verdict: Verdict::Pass,
+            bandwidth_gbs: bw,
+            tensor_tflops: tc,
+            max_temp_c: 60,
+            max_mem_temp_c: 0,
+            settle_temp_c: 60,
+            settle_mem_temp_c: 0,
+            avg_power_w: power,
+            avg_core_mhz: 1230.0,
+        }
+    }
+
+    #[test]
+    fn efficiency_scores_work_per_watt() {
+        let base = trial(800.0, 90.0, 150.0);
+        let e = |t: &Trial| score_for(t, &base, Profile::Efficient);
+        assert!((e(&base) - 100.0).abs() < 1e-9);
+        // same speed for 20% less power: 25% more work per watt
+        assert!((e(&trial(800.0, 90.0, 120.0)) - 125.0).abs() < 1e-9);
+        // speed blend is the LLM one
+        let mem = trial(960.0, 88.0, 150.0);
+        assert!((e(&mem) - score_for(&mem, &base, Profile::Llm)).abs() < 1e-9);
+        assert!((speed_for(&mem, &base, Profile::Efficient) - score_for(&mem, &base, Profile::Llm)).abs() < 1e-9);
+        // under the speed floor the score is scaled down by the shortfall
+        let slow = trial(640.0, 72.0, 75.0); // 80% speed, half the power
+        assert!((e(&slow) - 100.0 * 1.6 * (0.8 / EFFICIENT_MIN_SPEED)).abs() < 1e-9);
+        assert_eq!(e(&trial(800.0, 90.0, 0.0)), 0.0, "no power reading, no score");
+        assert_eq!(Profile::from_key("Efficient"), Some(Profile::Efficient));
+        assert_eq!(Profile::Training.next(), Profile::Efficient);
+        assert_eq!(Profile::Efficient.next(), Profile::Llm);
+        assert_eq!(Profile::Efficient.bandwidth_weight(), Profile::Llm.bandwidth_weight(), "LLM load mix");
+    }
+
+    #[test]
+    fn efficiency_raises_memory_skips_core_and_lowers_power() {
+        let mut rig = Fake::new();
+        rig.draws = true;
+        let lim = Limits { profile: Profile::Efficient, ..limits() };
+        let out = optimize(&mut rig, &lim, &mut |_, _, _| {}).unwrap();
+        let core: Vec<u32> = rig.log.iter().filter(|(_, p)| *p == Phase::Core).map(|(s, _)| s.core_mhz).collect();
+        assert_eq!(core, vec![1290], "one core step costs more than it gives, so the walk stops");
+        let power: Vec<u32> = rig.log.iter().filter(|(_, p)| *p == Phase::Power).map(|(s, _)| s.power_w).collect();
+        assert_eq!(power.first(), Some(&150), "starts one step under the drawn 174.5 W, not under the 250 W limit");
+        assert!(power.windows(2).all(|w| w[1] + POWER_STEP_W == w[0]), "walks down one step at a time");
+        assert!(power.iter().all(|&p| p >= lim.power_min_w));
+        assert_eq!(out.best.setting.ndiv, 82, "more bandwidth for a few watts pays");
+        assert_eq!(out.best.setting.core_mhz, 1230);
+        assert!(out.best.setting.power_w < 175);
+        assert_eq!(out.best.verdict, Verdict::Pass);
+        assert!(speed_for(&out.best, &out.baseline, Profile::Efficient) >= 100.0 * EFFICIENT_MIN_SPEED);
+        assert!(score_for(&out.best, &out.baseline, Profile::Efficient) > 130.0);
+
+        // the speed profiles never lower power on a card that is not hot
+        let mut rig = Fake::new();
+        rig.draws = true;
+        let out = optimize(&mut rig, &Limits { profile: Profile::Llm, ..limits() }, &mut |_, _, _| {}).unwrap();
+        assert_eq!(out.best.setting.power_w, 250);
     }
 
     #[test]

@@ -930,7 +930,7 @@ mod win {
                 if key.trim() == "profile" {
                     let word = value.split('#').next().unwrap_or("");
                     cfg.profile = tune::Profile::from_key(word)
-                        .ok_or_else(|| format!("{}: profile must be llm, balanced or training", path.display()))?;
+                        .ok_or_else(|| format!("{}: profile must be llm, balanced, training or efficient", path.display()))?;
                     continue;
                 }
                 let value: u32 = value
@@ -976,7 +976,8 @@ mod win {
                  # max_mem_temp: the optimizer's HBM2 temperature limit in °C, {MIN_TEMP}..{MAX_MEM_TEMP}.\r\n\
                  max_mem_temp={}\r\n\
                  # profile: what the optimizer tunes for: llm (chat, text generation),\r\n\
-                 # balanced, or training (training, fine-tuning, image generation).\r\n\
+                 # balanced, training (training, fine-tuning, image generation),\r\n\
+                 # or efficient (the most LLM work per watt: lower power, cooler).\r\n\
                  profile={}\r\n",
                 self.ndiv, self.core_mhz, self.power_w, self.max_temp, self.max_mem_temp, self.profile.key()
             )

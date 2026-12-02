@@ -85,7 +85,7 @@ core_mhz=0        # 0 = leave the core alone; up to 1380 (NVIDIA's own limit)
 power_w=0         # 0 = leave the power limit alone; otherwise watts
 max_temp=83       # the optimizer's GPU temperature limit, 60..87 °C
 max_mem_temp=85   # the optimizer's HBM2 temperature limit, 60..95 °C (kept 3 °C under the card's own maximum)
-profile=balanced  # what the optimizer tunes for: llm, balanced or training
+profile=balanced  # what the optimizer tunes for: llm, balanced, training or efficient
 ```
 
 RunV100 reads each card's PCI ID, so the memory walk starts at that card's
