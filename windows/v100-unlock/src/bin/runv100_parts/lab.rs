@@ -1741,7 +1741,7 @@ fn paint_lab(hdc: HDC, g: &Gdi, u: &Ui) {
     rounded(hdc, rect(RX - 6, HEADER_H + 10, RR + 6, BUTTON_Y - 10), s(14), rgb(PANEL), rgb((40, 44, 52)));
     text(hdc, "PERFORMANCE LAB", rect(RX + 6, HEADER_H + 20, RR, HEADER_H + 40), g.bold, rgb(GOLD), DT_SINGLELINE | DT_LEFT);
     let title = match l.mode {
-        LabMode::Options => "Both off by default. The optimizer starts at stock.".to_string(),
+        LabMode::Options => "All off by default. The optimizer starts at stock.".to_string(),
         _ if l.title.is_empty() => String::new(),
         _ => l.title.clone(),
     };
