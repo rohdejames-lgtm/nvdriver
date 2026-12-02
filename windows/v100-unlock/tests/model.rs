@@ -82,6 +82,8 @@ fn fake_device(root: &Path, bdf: &str, vendor: &str, device: &str) {
     fs::write(dir.join("device"), format!("{device}\n")).unwrap();
 }
 
+// Builds a fake Linux sysfs tree; its `0000:04:00.0` names are not valid Windows paths.
+#[cfg(unix)]
 #[test]
 fn discover_finds_only_tesla_v100s_in_pci_order() {
     let root = common::temp_dir("discover");
