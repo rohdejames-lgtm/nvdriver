@@ -74,9 +74,50 @@ Double-click it again at any time to see the verified clock, and to use
 Settings are in `RunV100.cfg`, created next to the exe on first run:
 
 ```
-ndiv=78        # 66..82, see the table above
+ndiv=78        # 65..82, see the table above (65 = stock)
 core_mhz=0     # 0 = leave the core alone; up to 1380 (NVIDIA's own limit)
+power_w=0      # 0 = leave the power limit alone; otherwise watts
+max_temp=83    # the optimizer's temperature limit, 60..87 °C
 ```
+
+### Performance lab: benchmark and optimizer (optional)
+
+The right side of the window offers two switches, both **off by default**,
+and a max temperature (83 °C by default). Press **Start**, or leave it: after
+a 10 s countdown it carries on with the setup only. While they run,
+animated tubes fill with the live numbers (memory bandwidth, tensor TFLOPS,
+FP32 TFLOPS, core clock, temperature with the limit line, power with the
+limit line), with a white mark at the "before" value. **Stop** ends either
+one safely and puts stock settings back first.
+
+* **Benchmark before and after** measures at stock, then again at the new
+  clocks: HBM2 bandwidth (device-to-device copies), FP16 tensor-core matrix
+  math and FP32. The log shows a before/after table, and the PASS banner the
+  gain. The kernels are PTX compiled by NVIDIA's driver, so no CUDA toolkit
+  is needed. A wrong tensor result at the new clocks counts as a failure and
+  puts stock clocks back.
+* **Optimize for AI** looks for the fastest settings your cooling can hold.
+  It never starts high: it measures stock first, then walks up one notch at a
+  time, one knob at a time:
+  1. memory clock (NDIV 65, 69, 72, 75, 78, 80, 82),
+  2. core application clock (NVIDIA's supported clocks above the default),
+  3. power limit: lower in 25 W steps if heat stopped the core walk (often
+     faster overall on air), or higher if the card allows more than default,
+  4. a 2-minute soak of the winner, stepping down until a soak passes.
+
+  Every trial is 25 s of an AI-style load (big copies plus tensor-core math)
+  and is rejected on any of: going over the max temperature, a single wrong
+  bit in the copied data or the tensor results, a new ECC error, or a clock
+  that did not take. After a memory error it also steps back one more notch
+  as daily headroom. "Fastest" is the **AI score**: the geometric mean of
+  memory bandwidth (token generation is bandwidth-bound) and tensor
+  throughput (prompt processing and training), 100 = stock. The winner is
+  saved to `RunV100.cfg` (old file kept as `RunV100.cfg.bak`) and applied
+  right away; later runs apply it without searching again. A full search
+  takes about 10 minutes. Run it again after changing fans or cooling.
+
+`RunV100.exe --bench result.txt` runs only the stock benchmark and writes the
+numbers to a file; it changes nothing.
 
 Notes:
 

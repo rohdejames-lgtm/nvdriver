@@ -913,7 +913,7 @@ fn draw_lab_button(item: &DRAWITEMSTRUCT, g: &Gdi) -> bool {
                 let u = ui();
                 if id == ID_BENCH { u.lab.bench } else { u.lab.optimize }
             };
-            fill(hdc, r, rgb(BG));
+            fill(hdc, r, rgb(PANEL));
             let h = r.bottom - r.top;
             let (tw, th) = (s(40), s(22));
             let track = RECT { left: r.left + s(2), top: r.top + (h - th) / 2, right: r.left + s(2) + tw, bottom: r.top + (h + th) / 2 };
@@ -938,11 +938,11 @@ fn draw_lab_button(item: &DRAWITEMSTRUCT, g: &Gdi) -> bool {
                 (u.lab.countdown, u.lab.bench || u.lab.optimize)
             };
             let label = match (n > 0, any) {
-                (true, _) => format!("Start  ·  {n}"),
+                (true, _) => format!("Start in {n} s"),
                 (false, true) => "Start".to_string(),
                 (false, false) => "Start (setup only)".to_string(),
             };
-            fill(hdc, r, rgb(BG));
+            fill(hdc, r, rgb(PANEL));
             rounded(hdc, r, s(10), rgb(if down { (170, 140, 86) } else { GOLD }), rgb(GOLD));
             if n > 0 {
                 // countdown drains from the right
@@ -1077,7 +1077,9 @@ fn draw_tube(hdc: HDC, g: &Gdi, i: usize, area: RECT, value: f64, measured: bool
 
     // the number, in the tube just under the surface
     let label = if measured { value_text(i, value) } else { "—".to_string() };
-    let ty = (level + s(4)).clamp(inner.top + s(6), inner.bottom - s(22));
+    // in the middle of the liquid, or just above it when the level is low
+    let ty = if inner.bottom - level > s(40) { (level + inner.bottom) / 2 - s(9) } else { level - s(22) };
+    let ty = ty.clamp(inner.top + s(6), inner.bottom - s(22));
     let tr = RECT { left: area.left - s(8), top: ty, right: area.right + s(8), bottom: ty + s(18) };
     let shadow = RECT { left: tr.left + 1, top: tr.top + 1, right: tr.right + 1, bottom: tr.bottom + 1 };
     text(hdc, &label, shadow, g.small, rgb((6, 7, 9)), DT_CENTER | DT_SINGLELINE);
@@ -1093,7 +1095,7 @@ fn paint_lab(hdc: HDC, g: &Gdi, u: &Ui) {
     rounded(hdc, rect(RX - 6, HEADER_H + 10, RR + 6, BUTTON_Y - 10), s(14), rgb(PANEL), rgb((40, 44, 52)));
     text(hdc, "PERFORMANCE LAB", rect(RX + 6, HEADER_H + 20, RR, HEADER_H + 40), g.bold, rgb(GOLD), DT_SINGLELINE | DT_LEFT);
     let title = match l.mode {
-        LabMode::Options => "Choose, then Start".to_string(),
+        LabMode::Options => "Both off by default. The optimizer starts at stock.".to_string(),
         _ if l.title.is_empty() => String::new(),
         _ => l.title.clone(),
     };
@@ -1108,8 +1110,6 @@ fn paint_lab(hdc: HDC, g: &Gdi, u: &Ui) {
                 rgb(if l.optimize { TEXT } else { MUTED }), DT_SINGLELINE | DT_VCENTER | DT_LEFT);
             rounded(hdc, rect(RR - 100, y + 1, RR - 48, y + 31), s(8), rgb(LOG_BG), rgb((70, 76, 88)));
             text(hdc, "°C", rect(RR - 44, y, RR, y + 32), g.body, rgb(MUTED), DT_SINGLELINE | DT_VCENTER | DT_LEFT);
-            text(hdc, "Off by default. The optimizer starts at stock and steps up; heat or one error ends a step.",
-                rect(RX + 6, OPT_Y + 162, RR, OPT_Y + 200), g.tiny, rgb(MUTED), DT_LEFT | DT_WORDBREAK);
         }
         _ => {
             let mut y = OPT_Y - 4;
@@ -1158,9 +1158,9 @@ fn paint_lab(hdc: HDC, g: &Gdi, u: &Ui) {
         let area = rect(x, TUBE_TOP, x + tw, TUBE_BOTTOM);
         draw_tube(hdc, g, i, area, shown[i], l.measured[i], l, t, live);
         let (name, unit) = TUBES[i];
-        let col = rect(RX + slot * i as i32 - 4, TUBE_BOTTOM + 6, RX + slot * (i as i32 + 1) + 4, TUBE_BOTTOM + 22);
+        let col = rect(RX + slot * i as i32 - 4, TUBE_BOTTOM + 4, RX + slot * (i as i32 + 1) + 4, TUBE_BOTTOM + 26);
         text(hdc, name, col, g.bold, rgb(TEXT), DT_CENTER | DT_SINGLELINE);
-        let col = RECT { top: col.top + s(17), bottom: col.bottom + s(16), ..col };
+        let col = RECT { top: col.top + s(21), bottom: col.bottom + s(16), ..col };
         text(hdc, unit, col, g.tiny, rgb(MUTED), DT_CENTER | DT_SINGLELINE);
     }
 
