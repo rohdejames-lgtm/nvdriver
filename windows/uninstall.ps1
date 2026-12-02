@@ -4,7 +4,7 @@
   stock memory clock back, and removes the v100bar0 kernel service.
   Run from an elevated PowerShell. Files under the install folder are kept.
 #>
-param([string]$InstallDir = 'X:\NVDriver-Win\V100Unlock\bin')
+param([string]$InstallDir = (Join-Path $env:ProgramFiles 'V100Unlock'))
 $ErrorActionPreference = 'Continue'
 
 if (Get-ScheduledTask -TaskName 'V100 HBM Unlock' -ErrorAction SilentlyContinue) {

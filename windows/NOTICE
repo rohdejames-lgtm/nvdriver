@@ -1,0 +1,23 @@
+RunV100 includes or draws on the following MIT-licensed work.
+
+1. v100-unlock (FBR-RAM-Downloader), Copyright (c) 2026 FBR ROM
+   Vendored in v100-unlock/, with its LICENSE and NOTICE kept there. The
+   Windows backend (src/winbar0.rs, the Windows parts of src/host.rs),
+   src/bin/runv100.rs, build.rs and assets/ were added for RunV100.
+
+2. 170tune, Copyright (c) 2026 Cachenetics
+   https://github.com/cachenetics/170tune
+   v100-unlock's write sequence follows its tools/hbm_mclk.c
+   (see v100-unlock/NOTICE).
+
+3. nvdriver, Copyright (c) 2026 QuixiAI / Eric Hartford
+   https://github.com/QuixiAI/nvdriver
+   The V100 HBM2 memory unlock idea, and the location of the GPU's internal
+   copy of its PCI configuration space (0x88000) that v100bar0.sys uses to
+   confirm a card's identity.
+
+The full text of the MIT License is in LICENSE.
+
+NVIDIA, Tesla and V100 are trademarks of NVIDIA Corporation. RunV100 is not
+affiliated with or endorsed by NVIDIA. The card artwork is original and drawn
+from primitives by v100-unlock/assets/make_art.py.

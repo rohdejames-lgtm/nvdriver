@@ -1,9 +1,11 @@
-# Tesla V100 HBM2 memory-clock unlock for Windows
+# RunV100: Tesla V100 HBM2 memory-clock unlock for Windows
 
-This brings nvdriver's V100 memory speed-up to Windows **without replacing
-NVIDIA's driver**. Your 3080, 4070 and V100 keep running on NVIDIA's driver,
-and CUDA, PyTorch and llama.cpp keep working as before. The only change is the
-V100's HBM2 memory clock:
+![RunV100](v100-unlock/assets/card.png)
+
+RunV100 raises the HBM2 memory clock of an NVIDIA Tesla V100 on Windows
+**without replacing NVIDIA's driver**. Your GPUs keep running on NVIDIA's
+driver, and CUDA, PyTorch and llama.cpp keep working as before; other GPUs in
+the machine are not touched. The only change is the V100's memory clock:
 
 | NDIV | Memory clock | Bandwidth vs. stock | Notes |
 |---:|---:|---:|---|
@@ -14,11 +16,27 @@ V100's HBM2 memory clock:
 | 80 | 1080 MHz | +23% | "sprint" |
 | 82 | 1107 MHz | +26% | V100S factory clock; errors on some SXM2 test cards |
 
-This is the same register change nvdriver makes on Linux (`hbm_clock.rs` was
-adapted from the tool vendored here, FBR-RAM-Downloader's `v100-unlock`, MIT).
-Memory-bound work speeds up the most. The upstream tool measured +10% plain
-LLM decode at 1053 MHz. Compute-bound work (large GEMMs) changes little. VRAM
-capacity does not change.
+It makes the same register change as [nvdriver](https://github.com/QuixiAI/nvdriver)'s
+Linux V100 memory unlock, using the `v100-unlock` tool from FBR-RAM-Downloader
+(vendored in `v100-unlock/`, MIT). Memory-bound work speeds up the most: the
+upstream tool measured +10% plain LLM decode at 1053 MHz. Compute-bound work
+(large GEMMs) changes little. VRAM capacity does not change.
+
+> **Status.** The clock-change logic and its safety checks come from the Linux
+> tool and are covered by its test suite, which also passes on Windows. The
+> Windows path (helper driver plus RunV100) has been built, tested in
+> simulation and reviewed, but **not yet run on a real V100 under Windows**.
+> Overclocking memory is at your own risk. Keep ECC on so errors are caught.
+
+## Requirements
+
+* Windows 10/11 x64 with NVIDIA's driver installed and the V100 visible in
+  `nvidia-smi`.
+* **Secure Boot off** and **test signing on**. The helper driver is signed
+  with a local test certificate, so Windows loads it only in test mode.
+  RunV100 offers to turn test signing on for you. Test mode lowers Windows'
+  driver-signing protection and some anti-cheat software refuses to run in
+  it.
 
 ## Using it: `RunV100.exe`
 
@@ -28,8 +46,7 @@ double-click it **after each reboot**. It asks for Administrator rights
 
 1. **First time only:** if Windows test signing is off, it explains why it is
    needed and offers to turn it on. Reboot, then double-click it again.
-   (Secure Boot is already off on this PC. A "Test Mode" watermark appears on
-   the desktop.)
+   A "Test Mode" watermark appears on the desktop.
 2. Installs and starts its built-in helper driver `v100bar0.sys`.
 3. Reads the V100's ECC counters. If this boot already has uncorrected errors
    or a pending page retirement, it stops and leaves stock clocks.
@@ -73,8 +90,9 @@ Notes:
 
 ## Find your card's clock (recommended)
 
-Your card has 72 lifetime corrected memory errors and 2 retired pages from its
-past. Step up gradually: set `ndiv=72` in `RunV100.cfg`, run RunV100, and use
+Every card is different, and older cards may already have corrected memory
+errors or retired pages (`nvidia-smi -q -d ECC,PAGE_RETIREMENT`). Step up
+gradually: set `ndiv=72` in `RunV100.cfg`, run RunV100, and use
 the card normally for a day. If the watchdog never trips, go to 75, then 78.
 If it trips at a step, use the step below it.
 
@@ -86,12 +104,12 @@ If it trips at a step, use the step below it.
   stock dividers at 810–1107 MHz. Only an elevated Administrator can open it.
 * RunV100 contains the whole `v100-unlock` tool. `v100-unlock.exe` is the same
   tool as a command line (`status`, `apply --ndiv N`, `restore`).
-* Your 3080 and 4070 are not touched.
+* Other GPUs are not touched: the helper only accepts V100 device IDs.
 
 ## Advanced: automatic at startup instead
 
-`install.ps1 -EnableAtStartup -Ndiv 78` installs the helper under
-`X:\NVDriver-Win\V100Unlock\bin` and registers a SYSTEM scheduled task that
+`install.ps1 -EnableAtStartup -Ndiv 78` (after `build.ps1`) installs the
+helper under `C:\Program Files\V100Unlock` and registers a SYSTEM scheduled task that
 does the same as RunV100 one minute after every boot (`v100-startup.ps1`,
 logs in `bin\logs`, trip file `ECC_TRIPPED.txt`). `uninstall.ps1` removes it.
 Use either this or RunV100, not both.
@@ -103,8 +121,8 @@ in an Administrator prompt and reboot.
 
 ## Safety design and independent review
 
-A separate reviewer read the helper, the Windows backend and the scripts
-before anything was loaded. Every finding was fixed:
+The helper, the Windows backend and the scripts were reviewed separately
+before anything was loaded, and every finding was fixed:
 
 * BAR0 is accepted only as a 32-bit, 16 MiB-aligned window below 4 GiB
   that is not RAM. The chip ID must read GV100, and the GPU's own copy of its
@@ -121,8 +139,8 @@ before anything was loaded. Every finding was fixed:
 * The startup-task install folder is limited to Administrators and SYSTEM,
   because the task runs from it as SYSTEM. RunV100 copies the helper into
   `C:\Windows\System32\drivers`, which only administrators can change.
-* The watchdog (RunV100 or the startup task) covers every V100 and gives each `nvidia-smi` call 20 s. A hang
-  counts as a failure and triggers a restore. Restores are retried, and a
+* The watchdog (RunV100 or the startup task) covers every V100 and gives
+  each `nvidia-smi` call 20 s. A hang counts as a failure and triggers a restore. Restores are retried, and a
   failed one is recorded.
 
 What is not covered: the helper trusts Windows' Configuration Manager for the
@@ -130,8 +148,27 @@ PCI location it reports, because it cannot read PCI config space itself.
 
 ## Building
 
-`build.ps1` builds `v100bar0.sys`, `v100-unlock.exe` and `RunV100.exe` (with
-the signed helper embedded) into `out\` using MSVC, the WDK copy under
-`X:\NVDriver-Win\Team1\toolchains`, and a private Rust toolchain installed by
-`setup-rust.ps1` under `X:\NVDriver-Win\toolchains\rust`. It also runs the
-tool's test suite.
+You need Visual Studio 2022 Build Tools (C++), the Windows Driver Kit (WDK)
+and Rust. From PowerShell in this folder:
+
+```powershell
+.\setup-rust.ps1     # optional: private Rust 1.100.0 under .toolchains\ (or use rustup)
+.\build.ps1          # -> out\RunV100.exe, out\v100-unlock.exe, out\v100bar0.sys
+```
+
+`build.ps1` compiles `v100bar0.sys`, signs it with a self-signed test
+certificate it creates once in your user certificate store, embeds it in
+`RunV100.exe`, and runs the test suite. Pass `-WdkRoot`/`-SdkInclude` if the
+WDK is not in the default `Windows Kits\10` location.
+
+`v100-unlock/assets/make_art.py` draws the card art and icon (Pillow, numpy).
+
+## Credits and license
+
+* **Idea, direction and hardware testing:** [rohdejames-lgtm](https://github.com/rohdejames-lgtm)
+* **Code:** written by Claude (Anthropic) in [Claude Code](https://claude.com/claude-code)
+
+MIT, see [LICENSE](LICENSE). Third-party parts and their licenses are listed in
+[NOTICE](NOTICE): FBR-RAM-Downloader's `v100-unlock` (MIT, which in turn
+follows 170tune, MIT) and register facts from nvdriver (MIT). Not affiliated
+with NVIDIA. Tesla and V100 are used only to name the hardware.

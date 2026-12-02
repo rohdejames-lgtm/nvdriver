@@ -4,19 +4,21 @@
   RunV100.exe (one-click front end with the signed helper embedded) into windows\out.
 
 .DESCRIPTION
-  Needs: Visual Studio 2022 Build Tools (MSVC), the WDK kernel headers/libs
-  (default: the copy already under X:\NVDriver-Win\Team1\toolchains), signtool
-  from the Windows SDK, and Rust (default: X:\NVDriver-Win\toolchains\rust).
+  Needs: Visual Studio 2022 Build Tools (MSVC), the Windows Driver Kit (WDK)
+  kernel headers/libs, signtool from the Windows SDK, and Rust (rustup on PATH,
+  or the private toolchain setup-rust.ps1 installs under .toolchains\rust).
+  The WDK and SDK are found under "Windows Kits\10" unless -WdkRoot/-SdkInclude
+  point elsewhere.
   Nothing is installed or loaded. Signing creates (once) a self-signed
   code-signing certificate "CN=V100Bar0 Local Test Signing" in the current
   user's personal store; it is only usable with Windows test signing on.
 #>
 param(
     [string]$Out = (Join-Path $PSScriptRoot 'out'),
-    [string]$WdkRoot = 'X:\NVDriver-Win\Team1\toolchains\wdk-release-10.0.26100.6584\projection',
-    [string]$WdkVersion = '10.0.26100.0',
-    [string]$SdkInclude = 'C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0',
-    [string]$RustRoot = 'X:\NVDriver-Win\toolchains\rust',
+    [string]$WdkRoot = (Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10'),
+    [string]$WdkVersion = '',
+    [string]$SdkInclude = '',
+    [string]$RustRoot = (Join-Path $PSScriptRoot '.toolchains\rust'),
     [switch]$SkipRust,
     [switch]$SkipSign
 )
@@ -45,6 +47,13 @@ $cl = Join-Path $msvcBin 'cl.exe'
 $link = Join-Path $msvcBin 'link.exe'
 
 # ---- WDK --------------------------------------------------------------------
+if (-not $WdkVersion) {
+    $WdkVersion = Get-ChildItem (Join-Path $WdkRoot 'Include') -Directory -ErrorAction SilentlyContinue |
+        Where-Object { Test-Path (Join-Path $_.FullName 'km\ntifs.h') } |
+        Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty Name
+    if (-not $WdkVersion) { throw "No WDK kernel headers (km\ntifs.h) under $WdkRoot\Include: install the WDK or pass -WdkRoot" }
+}
+if (-not $SdkInclude) { $SdkInclude = Join-Path (Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Include') $WdkVersion }
 $inc = Join-Path $WdkRoot "Include\$WdkVersion"
 $klib = Join-Path $WdkRoot "Lib\$WdkVersion\km\x64"
 foreach ($p in "$inc\km\ntifs.h", "$inc\km\crt", "$inc\shared", "$SdkInclude\shared\specstrings.h", "$klib\ntoskrnl.lib", "$klib\BufferOverflowFastFailK.lib") {
@@ -83,11 +92,16 @@ if (-not $SkipSign) {
 
 # ---- v100-unlock.exe ----------------------------------------------------------
 if (-not $SkipRust) {
-    $env:RUSTUP_HOME = Join-Path $RustRoot 'rustup'
-    $env:CARGO_HOME = Join-Path $RustRoot 'cargo'
-    $cargo = Join-Path $env:CARGO_HOME 'bin\cargo.exe'
-    if (-not (Test-Path $cargo)) { throw "Rust not found at $cargo (run setup-rust.ps1 first)" }
-    $env:PATH = (Join-Path $env:CARGO_HOME 'bin') + ';' + $env:PATH
+    $private = Join-Path $RustRoot 'cargo\bin\cargo.exe'
+    if (Test-Path $private) {
+        $env:RUSTUP_HOME = Join-Path $RustRoot 'rustup'
+        $env:CARGO_HOME = Join-Path $RustRoot 'cargo'
+        $env:PATH = (Join-Path $env:CARGO_HOME 'bin') + ';' + $env:PATH
+        $cargo = $private
+    } else {
+        $cargo = (Get-Command cargo.exe -ErrorAction SilentlyContinue).Source
+        if (-not $cargo) { throw 'Rust not found: install rustup, or run setup-rust.ps1' }
+    }
     $crate = Join-Path $PSScriptRoot 'v100-unlock'
     $env:CARGO_TARGET_DIR = Join-Path $Out 'cargo-target'
     # RunV100.exe embeds the helper; build.rs reads it from here.

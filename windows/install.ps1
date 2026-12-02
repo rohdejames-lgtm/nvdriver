@@ -15,7 +15,7 @@
   because v100bar0.sys is signed with a local test certificate.
 #>
 param(
-    [string]$InstallDir = 'X:\NVDriver-Win\V100Unlock\bin',
+    [string]$InstallDir = (Join-Path $env:ProgramFiles 'V100Unlock'),
     [switch]$EnableAtStartup,
     [ValidateRange(66, 82)][int]$Ndiv = 78,
     [ValidateRange(0, 1380)][int]$CoreMHz = 0

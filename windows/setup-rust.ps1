@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
-  Installs a private Rust toolchain under X:\NVDriver-Win\toolchains\rust for build.ps1.
+  Installs a private Rust toolchain under .toolchains\rust (next to this script) for build.ps1.
   Does not change PATH, the registry, or anything outside that folder.
 #>
-param([string]$RustRoot = 'X:\NVDriver-Win\toolchains\rust')
+param([string]$RustRoot = (Join-Path $PSScriptRoot '.toolchains\rust'))
 $ErrorActionPreference = 'Stop'
 $env:RUSTUP_HOME = Join-Path $RustRoot 'rustup'
 $env:CARGO_HOME = Join-Path $RustRoot 'cargo'
