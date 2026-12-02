@@ -13,11 +13,19 @@
  *     V100's BAR0: 16 MiB aligned, not system RAM, PMC_BOOT_0 reads as a
  *     GV100, and the GPU's own copy of its PCI config space (BAR0+0x88000)
  *     names NVIDIA, a V100 device ID, and this exact BAR0 address.
- *   - Reads must be aligned, inside BAR0, and outside the write-only HBM PLL
- *     multicast window 0x988000..0x98C000 (reading it hangs the PRI ring).
+ *   - BAR0 must be a 32-bit window below 4 GiB, as it is on every GV100 board.
+ *   - Reads are limited to exactly the registers v100-unlock uses: the chip ID,
+ *     the 16 memory-partition PLL CFG/COEFF registers and the 8 DRAM cycle
+ *     counters. Each read re-checks the chip ID first, so a card that went
+ *     away (disabled, powered down) is refused instead of read blindly. The
+ *     write-only multicast window 0x988000..0x98C000 is never readable.
  *   - The only register that can be written is HBMPLL_COEFF_MC (0x98BC98),
  *     and only with the card's current coefficient with a new NDIV in 60..82
  *     (810..1107 MHz) at stock dividers (MDIV 2, PLDIV 1). Nothing else, ever.
+ *
+ * The PCI bus/device/function a card is listed under is what the caller
+ * reported (from Windows' Configuration Manager); the helper cannot read PCI
+ * config space itself. The card is identified by its verified BAR0 address.
  *
  * Register facts come from FBR-RAM-Downloader v100-unlock (MIT) and nvdriver
  * src/nvidia/src/gpu/hbm_clock.rs and registers.rs (PCFG_BASE = 0x88000).
@@ -31,11 +39,17 @@
 #define PCFG_BASE 0x088000u
 #define PCFG_ID (PCFG_BASE + 0x00u)
 #define PCFG_BAR0 (PCFG_BASE + 0x10u)
-#define PCFG_BAR0_HIGH (PCFG_BASE + 0x14u)
 #define HBMPLL_COEFF_MC 0x98BC98u
 #define NO_READ_START 0x988000u
 #define NO_READ_END 0x98C000u
 #define FBPA0_COEFF 0x903C98u
+#define FBPA_CFG_BASE 0x903C90u
+#define FBPA_STRIDE 0x4000u
+#define FBPA_COUNT 16u
+#define DRAM_COUNTER_BASE 0x130000u
+#define DRAM_COUNTER_STRIDE 0x100u
+#define HBM_PLL_COUNT 8u
+#define FOUR_GIB 0x100000000ull
 #define NVIDIA_VENDOR 0x10DEu
 
 #define STOCK_MDIV 2u
@@ -106,8 +120,10 @@ static BOOLEAN OverlapsRam(ULONGLONG pa, ULONGLONG len)
     }
     for (r = ranges; r->BaseAddress.QuadPart != 0 || r->NumberOfBytes.QuadPart != 0; r++) {
         ULONGLONG base = (ULONGLONG)r->BaseAddress.QuadPart;
-        ULONGLONG end = base + (ULONGLONG)r->NumberOfBytes.QuadPart;
-        if (pa < end && base < pa + len) {
+        ULONGLONG size = (ULONGLONG)r->NumberOfBytes.QuadPart;
+        /* [pa, pa+len) and [base, base+size) overlap. Callers keep pa+len
+         * below 4 GiB; written without sums that could wrap. */
+        if ((base >= pa && base - pa < len) || (pa >= base && pa - base < size)) {
             overlap = TRUE;
             break;
         }
@@ -116,23 +132,53 @@ static BOOLEAN OverlapsRam(ULONGLONG pa, ULONGLONG len)
     return overlap;
 }
 
+/* TRUE if the mapping at va is a Tesla V100 whose BAR0 is pa (< 4 GiB).
+ * The chip ID is read first; nothing else is read unless it is a GV100. */
+static BOOLEAN IsV100At(PUCHAR va, ULONGLONG pa, ULONG *device_id)
+{
+    ULONG id, bar;
+    if (RdVa(va, PMC_BOOT_0) != BOOT0_GV100) {
+        return FALSE;
+    }
+    id = RdVa(va, PCFG_ID);
+    bar = RdVa(va, PCFG_BAR0);
+    /* Memory BAR, 32-bit type (bits 2:1 == 0), at exactly this address. */
+    if ((id & 0xFFFFu) != NVIDIA_VENDOR || !IsV100(id >> 16) || (bar & 0x7u) != 0 ||
+        (ULONGLONG)(bar & ~0xFu) != pa) {
+        return FALSE;
+    }
+    *device_id = id >> 16;
+    return TRUE;
+}
+
 static NTSTATUS AddCard(const V100BAR0_ADD_REQUEST *req, unsigned int *index)
 {
     ULONGLONG pa = ((ULONGLONG)req->bar0_high << 32) | req->bar0_low;
     PHYSICAL_ADDRESS phys;
     PUCHAR va;
-    ULONG boot0, id, bar, bar_high, i;
-    BOOLEAN bar64;
+    ULONG device_id = 0, i;
+    BOOLEAN ram;
     NTSTATUS status = STATUS_SUCCESS;
 
-    if (pa == 0 || (pa & (BAR0_SIZE - 1)) != 0 || req->bus > 255 || req->device > 31 ||
-        req->function > 7) {
+    /* GV100's BAR0 is a 32-bit, 16 MiB-aligned window: anything else is not one. */
+    if (pa == 0 || req->bar0_high != 0 || (pa & (BAR0_SIZE - 1)) != 0 ||
+        pa > FOUR_GIB - BAR0_SIZE || req->bus > 255 || req->device > 31 || req->function > 7) {
         return STATUS_INVALID_PARAMETER;
     }
+    /* Outside the lock: it allocates and its IRQL requirement is undocumented. */
+    ram = OverlapsRam(pa, BAR0_SIZE);
 
     ExAcquireFastMutex(&g_lock);
     for (i = 0; i < g_count; i++) {
         if (g_cards[i].pa == pa) {
+            /* Already mapped: verify again, the card may have gone away. */
+            if (!IsV100At(g_cards[i].va, pa, &device_id)) {
+                status = STATUS_DEVICE_NOT_READY;
+                goto out;
+            }
+            g_cards[i].bus = req->bus;
+            g_cards[i].device = req->device;
+            g_cards[i].function = req->function;
             *index = i;
             goto out;
         }
@@ -141,7 +187,7 @@ static NTSTATUS AddCard(const V100BAR0_ADD_REQUEST *req, unsigned int *index)
         status = STATUS_INSUFFICIENT_RESOURCES;
         goto out;
     }
-    if (OverlapsRam(pa, BAR0_SIZE)) {
+    if (ram) {
         status = STATUS_CONFLICTING_ADDRESSES;
         goto out;
     }
@@ -151,19 +197,7 @@ static NTSTATUS AddCard(const V100BAR0_ADD_REQUEST *req, unsigned int *index)
         status = STATUS_INSUFFICIENT_RESOURCES;
         goto out;
     }
-    /* Chip ID first: nothing else is read unless this is a GV100. */
-    boot0 = RdVa(va, PMC_BOOT_0);
-    if (boot0 != BOOT0_GV100) {
-        MmUnmapIoSpace(va, BAR0_SIZE);
-        status = STATUS_DEVICE_CONFIGURATION_ERROR;
-        goto out;
-    }
-    id = RdVa(va, PCFG_ID);
-    bar = RdVa(va, PCFG_BAR0);
-    bar64 = ((bar >> 1) & 3u) == 2u;
-    bar_high = bar64 ? RdVa(va, PCFG_BAR0_HIGH) : 0;
-    if ((id & 0xFFFFu) != NVIDIA_VENDOR || !IsV100(id >> 16) || (bar & 1u) != 0 ||
-        (bar & ~0xFu) != req->bar0_low || bar_high != req->bar0_high) {
+    if (!IsV100At(va, pa, &device_id)) {
         MmUnmapIoSpace(va, BAR0_SIZE);
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
         goto out;
@@ -173,7 +207,7 @@ static NTSTATUS AddCard(const V100BAR0_ADD_REQUEST *req, unsigned int *index)
     g_cards[g_count].bus = req->bus;
     g_cards[g_count].device = req->device;
     g_cards[g_count].function = req->function;
-    g_cards[g_count].device_id = id >> 16;
+    g_cards[g_count].device_id = device_id;
     *index = g_count;
     g_count++;
 out:
@@ -181,17 +215,40 @@ out:
     return status;
 }
 
+/* Exactly the registers v100-unlock reads. */
+static BOOLEAN IsReadable(ULONG off)
+{
+    ULONG rel;
+    if (off == PMC_BOOT_0) {
+        return TRUE;
+    }
+    if (off >= FBPA_CFG_BASE && off < FBPA_CFG_BASE + FBPA_COUNT * FBPA_STRIDE) {
+        rel = (off - FBPA_CFG_BASE) % FBPA_STRIDE;
+        return rel == 0 || rel == 8; /* PLL CFG, PLL COEFF */
+    }
+    if (off >= DRAM_COUNTER_BASE && off < DRAM_COUNTER_BASE + HBM_PLL_COUNT * DRAM_COUNTER_STRIDE) {
+        rel = (off - DRAM_COUNTER_BASE) % DRAM_COUNTER_STRIDE;
+        return rel == 0x34 || rel == 0x38; /* counter low, high */
+    }
+    return FALSE;
+}
+
 /* Caller holds g_lock. */
 static NTSTATUS ReadReg(const V100BAR0_READ_REQUEST *req, ULONG *value)
 {
+    const V100_CARD *card;
     if (req->index >= g_count) {
         return STATUS_INVALID_PARAMETER;
     }
     if ((req->offset & 3u) != 0 || req->offset >= BAR0_SIZE ||
-        (req->offset >= NO_READ_START && req->offset < NO_READ_END)) {
+        (req->offset >= NO_READ_START && req->offset < NO_READ_END) || !IsReadable(req->offset)) {
         return STATUS_ACCESS_DENIED;
     }
-    *value = Rd(&g_cards[req->index], req->offset);
+    card = &g_cards[req->index];
+    if (Rd(card, PMC_BOOT_0) != BOOT0_GV100) {
+        return STATUS_DEVICE_NOT_READY; /* card gone, powered down, or its bus hung */
+    }
+    *value = req->offset == PMC_BOOT_0 ? BOOT0_GV100 : Rd(card, req->offset);
     return STATUS_SUCCESS;
 }
 

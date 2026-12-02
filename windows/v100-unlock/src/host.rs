@@ -2,13 +2,13 @@
 //! the cards' BARs. Linux reaches BAR0 through sysfs; Windows through the
 //! `v100bar0.sys` helper.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(unix)]
+use std::fs::OpenOptions;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
-#[cfg(windows)]
-use std::os::windows::fs::OpenOptionsExt;
 #[cfg(unix)]
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,9 +29,6 @@ pub type AnyUnit<'a> = Unit<Box<dyn Bar0 + 'a>>;
 /// the lock or hold it to block a run.
 #[cfg(unix)]
 const LOCK_PATH: &str = "/run/v100-unlock.lock";
-/// Under %ProgramData%, which every user of the machine shares.
-#[cfg(windows)]
-const LOCK_PATH: &str = r"C:\ProgramData\v100-unlock.lock";
 
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 
@@ -101,9 +98,19 @@ pub fn require_root() -> Result<(), Outcome> {
     Ok(())
 }
 
-/// One v100-unlock at a time. The lock is held until the file is dropped.
-pub fn lock() -> Result<File, Outcome> {
-    lock_at(&[LOCK_PATH])
+/// One v100-unlock at a time. The lock is held until the value is dropped.
+#[cfg(unix)]
+pub fn lock() -> Result<Option<File>, Outcome> {
+    lock_at(&[LOCK_PATH]).map(Some)
+}
+
+/// One v100-unlock at a time. On Windows the v100bar0 helper admits a single
+/// open handle, and only to an elevated Administrator, so holding the cards
+/// is the lock. (A lock file in a shared folder could be pre-created or held
+/// by any user to block a safety `restore`.)
+#[cfg(windows)]
+pub fn lock() -> Result<Option<File>, Outcome> {
+    Ok(None)
 }
 
 /// [`lock`] on the first of `paths` that can be opened.
@@ -132,44 +139,6 @@ fn lock_at(paths: &[&str]) -> Result<File, Outcome> {
         return Err(refused("another v100-unlock is already running"));
     }
     Ok(file)
-}
-
-/// [`lock`] on the first of `paths` that can be opened. Opening with no
-/// sharing is the lock: a second open fails with a sharing violation until
-/// the first handle is closed. A reparse point (symlink) is never followed.
-#[cfg(windows)]
-fn lock_at(paths: &[&str]) -> Result<File, Outcome> {
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    const ERROR_SHARING_VIOLATION: i32 = 32;
-    let mut busy = false;
-    for path in paths {
-        match OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .share_mode(0)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-        {
-            Ok(file) => {
-                let symlink = file.metadata().map(|m| m.file_type().is_symlink()).unwrap_or(true);
-                if symlink {
-                    continue;
-                }
-                return Ok(file);
-            }
-            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => busy = true,
-            Err(_) => {}
-        }
-    }
-    if busy {
-        Err(refused("another v100-unlock is already running"))
-    } else {
-        Err(refused(format!(
-            "cannot create the lock file {}",
-            paths.join(" or ")
-        )))
-    }
 }
 
 /// The cards the user named, in PCI order; every card if none was named.
@@ -211,7 +180,12 @@ pub fn open_cards(wanted: &[Bdf], access: Access) -> Result<Vec<AnyUnit<'static>
 
     let device = Device::open().map_err(|e| refused(e.to_string()))?;
     for card in discover().map_err(|e| refused(e.to_string()))? {
-        device.add(&card).map_err(|e| refused(e.to_string()))?;
+        if let Err(e) = device.add(&card) {
+            // One unreachable card must not stop a `restore` of the others.
+            // A card named with --card that is not added is refused by
+            // `select` below as "no Tesla V100 at ...".
+            eprintln!("v100-unlock: skipping a card: {e}");
+        }
     }
     let mut found = Vec::new();
     for (index, entry) in device
@@ -257,6 +231,7 @@ pub fn refused(reason: impl Into<String>) -> Outcome {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn temp_lock(tag: &str) -> String {
         let path =
             std::env::temp_dir().join(format!("v100-unlock-{tag}-{}.lock", std::process::id()));
@@ -264,6 +239,7 @@ mod tests {
         path.to_string_lossy().into_owned()
     }
 
+    #[cfg(unix)]
     #[test]
     fn only_one_run_holds_the_lock() {
         let path = temp_lock("lock");
@@ -291,6 +267,7 @@ mod tests {
         let _ = std::fs::remove_file(&target);
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_lock_falls_back_to_the_next_path() {
         let path = temp_lock("fallback");

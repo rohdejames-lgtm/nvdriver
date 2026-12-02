@@ -18,7 +18,7 @@ param(
     [string]$InstallDir = 'X:\NVDriver-Win\V100Unlock\bin',
     [switch]$EnableAtStartup,
     [ValidateRange(66, 82)][int]$Ndiv = 78,
-    [int]$CoreMHz = 0
+    [ValidateRange(0, 1380)][int]$CoreMHz = 0
 )
 $ErrorActionPreference = 'Stop'
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -32,6 +32,12 @@ if ($options -notmatch 'TESTSIGNING') {
 
 $out = Join-Path $PSScriptRoot 'out'
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+# The boot task runs files from here as SYSTEM, and the kernel service loads
+# v100bar0.sys from here: only Administrators and SYSTEM may change them.
+# Users keep read access (logs). Inherited "Modify for Authenticated Users"
+# from the drive root is removed.
+& icacls.exe $InstallDir /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' /T /C /Q | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "icacls could not lock down $InstallDir ($LASTEXITCODE)" }
 foreach ($f in 'v100bar0.sys', 'v100-unlock.exe') {
     if (-not (Test-Path (Join-Path $out $f))) { throw "missing $out\${f}: run build.ps1 first" }
 }

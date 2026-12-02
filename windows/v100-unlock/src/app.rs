@@ -105,7 +105,7 @@ fn with_cards<T>(
     }
     host::require_root()?;
     let _lock = match access {
-        Access::ReadWrite => Some(host::lock()?),
+        Access::ReadWrite => host::lock()?,
         Access::ReadOnly => None,
     };
     let units = host::open_cards(&cli.cards, access)?;
