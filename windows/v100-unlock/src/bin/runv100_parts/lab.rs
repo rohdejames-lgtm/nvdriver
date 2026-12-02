@@ -819,6 +819,7 @@ fn efficiency_cli(args: &[String]) -> i32 {
         max_temp: DEFAULT_MAX_TEMP,
         max_mem_temp: DEFAULT_MAX_MEM_TEMP,
     };
+    NO_HELPER.store(true, Ordering::Relaxed); // memory stays at stock: no helper calls
     let models = detect_models();
     say(&format!("Efficiency test on {models} (memory at stock; nothing is saved)"));
     let (text, ok) = match open_gpus() {
@@ -1052,7 +1053,9 @@ impl tune::Rig for WinRig<'_> {
             t.verdict = verdict;
             return t;
         }
-        read_banks();
+        if !no_helper() {
+            read_banks();
+        }
         let ecc_before: Vec<_> = self.g.cards.iter().map(|c| self.g.nvml.ecc(c.nvml)).collect();
         lab(|l| l.clock = Some((Instant::now(), Duration::from_secs(seconds))));
         // the stock baseline heat-soaks the card: it runs until the
@@ -1395,12 +1398,14 @@ fn result_text(best: &tune::Trial, base: &tune::Trial, stock: tune::Setting, pro
         hbm_text((best.max_mem_temp_c > 0).then_some(best.max_mem_temp_c))
     );
     let speed = tune::speed_for(best, base, tune::Profile::Llm);
-    let per_watt = tune::score_for(best, base, tune::Profile::Efficient);
     t += &format!("LLM speed: {speed:.0}% of stock\n");
-    t += &format!(
-        "LLM tokens per watt (estimate): {:+.0}% vs stock\n",
-        if per_watt > 0.0 { per_watt - 100.0 } else { 0.0 }
-    );
+    // plain speed per watt, without the efficiency profile's speed floor
+    if best.avg_power_w > 0.0 && base.avg_power_w > 0.0 && speed > 0.0 {
+        let per_watt = speed / (best.avg_power_w / base.avg_power_w);
+        t += &format!("LLM tokens per watt (estimate): {:+.0}% vs stock\n", per_watt - 100.0);
+    } else {
+        t += "LLM tokens per watt: unknown (no power reading)\n";
+    }
     if !profile.per_watt() {
         t += &format!("AI score ({}): {:.0} (stock = 100)\n", profile.key(), tune::score_for(best, base, profile));
     }

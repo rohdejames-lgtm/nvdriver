@@ -260,6 +260,9 @@ mod win {
     }
 
     fn step(i: usize, st: St, detail: &str) {
+        if i >= ui().steps.len() {
+            return; // command-line modes (--efficiency) have no step list
+        }
         update(|u| {
             u.steps[i].1 = st;
             u.steps[i].2 = detail.to_string();
@@ -467,7 +470,7 @@ mod win {
         dbg(&format!("SystemStartOptions: {:?}", options));
         let on = matches!(&options, Some((0, out)) if out.to_ascii_uppercase().contains("TESTSIGNING"));
         if !on {
-            step(S_SIGN, St::Fail, "off");
+            step(S_SIGN, St::Skip, "off: memory stays at stock");
             say("Windows test signing is off. The helper driver is signed with a local test");
             say("certificate, so Windows loads it only with test signing on (Secure Boot off).");
             let msg = if ask("Windows test signing is off.\n\nTurn it on now? You then need to reboot and run RunV100 again.\n\nA \"Test Mode\" watermark appears on the desktop.") {
@@ -492,10 +495,13 @@ mod win {
             say("optimizer still run and tune the core clock and power limit (Efficiency suits this best).");
             REBOOT_NOTE.lock().unwrap_or_else(|e| e.into_inner()).replace(msg.to_string());
             lab(|l| {
-                l.profile = tune::Profile::Efficient;
-                l.note = "Test signing is off, so the memory clock stays at stock. The benchmark and the \
-                          optimizer still run: they tune the core clock and power limit. Efficiency is preselected."
-                    .into();
+                if !l.started {
+                    // still choosing: suggest the profile that suits this run
+                    l.profile = tune::Profile::Efficient;
+                    l.note = "Test signing is off, so the memory clock stays at stock. The benchmark and the \
+                              optimizer can still run: they tune the core clock and power limit. Efficiency is preselected."
+                        .into();
+                }
             });
             update(|u| {
                 u.subtitle = "Memory stays at stock: test signing is off".into();
@@ -506,7 +512,7 @@ mod win {
         }
 
         // -- trip flag from an earlier watchdog run
-        if let Some(why) = tripped() {
+        if let Some(why) = tripped().filter(|_| !no_helper()) {
             say(&format!("The ECC watchdog stopped the overclock earlier:\n  {why}"));
             if !ask(&format!(
                 "The ECC watchdog stopped the overclock earlier:\n\n{why}\n\nConsider a lower ndiv in RunV100.cfg first.\n\nClear this and continue?"
@@ -731,7 +737,16 @@ mod win {
                 return Err((S_CLOCK, format!("the clock change ended in an unknown state (exit {code})"), true));
             }
         }
-        step(S_CLOCK, St::Ok, &format!("{} MHz", mhz(ndiv)));
+        let knobs = [
+            (cfg.core_mhz > 0).then(|| format!("core {} MHz", cfg.core_mhz)),
+            (cfg.power_w > 0).then(|| format!("{} W", cfg.power_w)),
+        ];
+        let knobs: Vec<String> = knobs.into_iter().flatten().collect();
+        step(S_CLOCK, St::Ok, &if knobs.is_empty() {
+            format!("{} MHz", mhz(ndiv))
+        } else {
+            format!("{} MHz · {}", mhz(ndiv), knobs.join(" · "))
+        });
 
         // -- watchdog (it guards the memory overclock, which needs the helper)
         if no_helper() {
