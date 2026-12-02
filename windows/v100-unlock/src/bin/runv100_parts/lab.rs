@@ -952,10 +952,18 @@ fn draw_lab_button(item: &DRAWITEMSTRUCT, g: &Gdi) -> bool {
                     rounded(hdc, shade, s(10), rgb((176, 146, 90)), rgb((176, 146, 90)));
                 }
             }
-            text(hdc, &label, r, g.bold, rgb((20, 18, 14)), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            let mut w: Vec<u16> = label.encode_utf16().collect();
+            let mut tr = r;
+            let (drawn, color, mode, align) = unsafe {
+                SetBkMode(hdc, TRANSPARENT as i32);
+                SelectObject(hdc, g.bold as HGDIOBJ);
+                SetTextColor(hdc, rgb((20, 18, 14)));
+                let drawn = DrawTextW(hdc, w.as_mut_ptr(), w.len() as i32, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                (drawn, GetTextColor(hdc), GetBkMode(hdc), GetTextAlign(hdc))
+            };
             if std::env::var_os("RUNV100_DRAWDBG").is_some() {
-                let line = format!("start: label={label:?} rect=({},{},{},{}) action={} state={}\n",
-                    r.left, r.top, r.right, r.bottom, item.itemAction, item.itemState);
+                let line = format!("start: label={label:?} rect=({},{},{},{}) action={} state={} drawn={drawn} color={color:06x} mode={mode} align={align} rop={}\n",
+                    r.left, r.top, r.right, r.bottom, item.itemAction, item.itemState, unsafe { GetROP2(hdc) });
                 let _ = std::fs::OpenOptions::new().create(true).append(true).open(data_dir().join("drawdbg.txt"))
                     .and_then(|mut f| f.write_all(line.as_bytes()));
             }
