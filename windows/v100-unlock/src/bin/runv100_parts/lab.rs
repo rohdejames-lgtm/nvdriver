@@ -953,6 +953,12 @@ fn draw_lab_button(item: &DRAWITEMSTRUCT, g: &Gdi) -> bool {
                 }
             }
             text(hdc, &label, r, g.bold, rgb((20, 18, 14)), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            if std::env::var_os("RUNV100_DRAWDBG").is_some() {
+                let line = format!("start: label={label:?} rect=({},{},{},{}) action={} state={}\n",
+                    r.left, r.top, r.right, r.bottom, item.itemAction, item.itemState);
+                let _ = std::fs::OpenOptions::new().create(true).append(true).open(data_dir().join("drawdbg.txt"))
+                    .and_then(|mut f| f.write_all(line.as_bytes()));
+            }
             true
         }
         ID_STOP => {
