@@ -85,6 +85,13 @@ mod win {
     const EVENT_MODIFY_STATE: u32 = 0x0002;
 
     pub fn main() -> i32 {
+        // A crash anywhere is written to %ProgramData%\V100Unlock\crash-*.txt
+        // together with the debug log so far.
+        std::panic::set_hook(Box::new(|info| {
+            let debug = UI.try_lock().map(|u| u.debug.clone()).unwrap_or_default();
+            let text = format!("RunV100 {} crashed: {info}\r\n\r\n{debug}", env!("CARGO_PKG_VERSION"));
+            let _ = std::fs::write(data_dir().join(format!("crash-{}.txt", file_stamp())), text);
+        }));
         let args: Vec<String> = std::env::args().skip(1).collect();
         match args.first().map(String::as_str) {
             Some("--watchdog") => return watchdog(&args[1..]),
