@@ -154,7 +154,8 @@ driver.
   number), then runs tensor-core math and checks a sample of its exact results. A trial
   fails on any of:
   * a wrong memory word or a wrong value in the tensor sample,
-  * a new ECC error,
+  * a new corrected ECC error, any uncorrected one since boot, or a page
+    retirement pending,
   * an HBM2 PLL that backed off or a memory partition that lost its lock
     when re-read after the load,
   * NVIDIA's own thermal or hardware slowdown kicking in,
@@ -180,9 +181,10 @@ without the helper driver, so it works with test signing off and needs no
 reboot: the memory stays at stock and only the power limit and core clock
 are tuned. Afterwards power and clocks go back to stock (default) and
 nothing is saved; the file says what it would keep (`result=stock` when
-nothing beat stock). It takes 10 to 20 minutes and cannot be stopped
-cleanly: if it is killed, the power limit stays lowered until the next
-reboot or until RunV100 is run again.
+nothing beat stock). A quick run takes about 10 to 20 minutes, a thorough
+one over 40. It cannot be stopped cleanly: if it is killed, the lowered
+power limit and any raised core clock stay until the next reboot (or
+`nvidia-smi -pl 250` and `nvidia-smi -rac` as Administrator).
 
 RunV100 is a window program that asks for Administrator rights, so these
 commands return to the prompt at once and keep running in the background.

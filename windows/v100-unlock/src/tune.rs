@@ -328,7 +328,8 @@ pub struct Outcome {
 
 /// Runs the search. `report` sees every trial as it finishes, with the
 /// trial the scores are relative to.
-/// Fails only when no setting, stock or cooled, passes (then nothing can be tuned).
+/// Fails only when no setting, stock or cooled, passes (then nothing can be tuned):
+/// with the stock trial when heat was the cause, else with the trial that failed.
 pub fn optimize(
     rig: &mut dyn Rig,
     limits: &Limits,
@@ -552,8 +553,10 @@ pub fn optimize(
     match t.verdict {
         Verdict::Pass => done(t, trials, false),
         Verdict::Stopped => done(start, trials, true),
-        // nothing held up for a soak: like a card too hot at every power
-        _ => Err(base),
+        // too hot even cooled: like a card too hot at every power limit
+        Verdict::TooHot => Err(base),
+        // failed for another reason (errors, an apply failure): say that
+        _ => Err(t),
     }
 }
 
@@ -972,7 +975,8 @@ mod tests {
         rig.soak_fails = 100;
         let out = optimize(&mut rig, &limits(), &mut |_, _, _| {});
         let err = out.expect_err("no soak passed, so nothing is kept");
-        assert_eq!(err.setting, limits().stock());
+        assert_eq!(err.verdict, Verdict::Errors, "the failed soak, with its own reason");
+        assert!(err.setting.power_w < 250);
         let soaks: Vec<Setting> = rig.log.iter().filter(|(_, p)| *p == Phase::Soak).map(|(s, _)| *s).collect();
         assert!(!soaks.is_empty());
 

@@ -14,8 +14,9 @@
   5. Watchdog, for every V100: every WatchSeconds it reads the volatile ECC
      counters (each nvidia-smi call has a 20 s timeout). Any new corrected or
      uncorrected error, a pending page retirement, or counters that cannot be
-     read (including a hung nvidia-smi) runs v100-unlock restore, retried until
-     it succeeds, and writes the trip file so later boots stay at stock.
+     read (including a hung nvidia-smi) runs v100-unlock restore (up to 10
+     tries), resets the core application clock if -CoreMHz set one, and
+     writes the trip file so later boots stay at stock.
      Every 10 min it logs v100-unlock status.
 
   Output goes to <InstallDir>\logs\v100-<date>.log.

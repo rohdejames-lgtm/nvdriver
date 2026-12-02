@@ -501,6 +501,8 @@ struct Banks {
     locks: Vec<Option<bool>>,
     /// When they were read.
     at: String,
+    /// (card, PLL MHz, partition locks) of every card after the first.
+    others: Vec<(String, Vec<f64>, Vec<Option<bool>>)>,
 }
 
 /// Parses `status --detail` output.
@@ -511,22 +513,25 @@ fn parse_banks(out: &str) -> Option<Banks> {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("banks ") {
             b.cards += 1;
-            if b.cards > 1 {
-                continue;
-            }
             let mut parts = rest.split_whitespace();
-            b.card = parts.next()?.to_string();
+            let card = parts.next()?.to_string();
+            let (mut pll, mut locks) = (Vec::new(), Vec::new());
             for part in parts {
                 if let Some(v) = part.strip_prefix("pll=") {
-                    b.pll = v.split(',').filter_map(|x| x.parse().ok()).collect();
+                    pll = v.split(',').filter_map(|x| x.parse().ok()).collect();
                 } else if let Some(v) = part.strip_prefix("lock=") {
-                    b.locks = v.chars().map(|c| match c {
+                    locks = v.chars().map(|c| match c {
                         '1' => Some(true),
                         '0' => Some(false),
                         _ => None,
                     }).collect();
                 }
             }
+            if b.cards > 1 {
+                b.others.push((card, pll, locks));
+                continue;
+            }
+            (b.card, b.pll, b.locks) = (card, pll, locks);
             b.target_mhz = target.unwrap_or(0.0);
         } else if target.is_none() && line.contains("(NDIV ") {
             // "31:00.0 · V100-PCIE-32GB · 1053.0 MHz (NDIV 78) · metered ..."
@@ -546,11 +551,18 @@ fn pll_backoff(ndiv: u8) -> Option<String> {
         return Some("the memory PLLs could not be re-read after the load".into());
     };
     let want = 13.5 * ndiv as f64;
-    if let Some((i, m)) = b.pll.iter().enumerate().find(|(_, m)| (**m - want).abs() > 2.0) {
-        return Some(format!("HBM PLL {i} is at {m:.1} MHz after the load, not {want:.1}"));
-    }
-    if let Some(i) = b.locks.iter().position(|l| *l == Some(false)) {
-        return Some(format!("memory partition FB{i} lost its PLL lock"));
+    // every card, not only the one in the picture
+    let first = (b.card.clone(), b.pll.clone(), b.locks.clone());
+    for (card, pll, locks) in std::iter::once(&first).chain(b.others.iter()) {
+        if pll.is_empty() {
+            return Some(format!("{card}: the memory PLLs could not be re-read after the load"));
+        }
+        if let Some((i, m)) = pll.iter().enumerate().find(|(_, m)| (**m - want).abs() > 2.0) {
+            return Some(format!("{card}: HBM PLL {i} is at {m:.1} MHz after the load, not {want:.1}"));
+        }
+        if let Some(i) = locks.iter().position(|l| *l == Some(false)) {
+            return Some(format!("{card}: memory partition FB{i} lost its PLL lock"));
+        }
     }
     None
 }
@@ -1298,6 +1310,10 @@ fn run_optimizer(g: &Gpus, opts: &Options, memory: bool) -> Result<Option<(tune:
             hbm_text((base.max_mem_temp_c > 0).then_some(base.max_mem_temp_c)),
             temps.core,
             temps.hbm
+        )),
+        Err(t) if t.setting != limits.stock() => Err(format!(
+            "stock was too hot, and the lower power limit {} W that fit it failed its soak ({:?}), so nothing can be tuned",
+            t.setting.power_w, t.verdict
         )),
         Err(base) => Err(format!("stock settings did not pass ({:?}), so nothing can be tuned", base.verdict)),
         Ok(out) if out.stopped => {
@@ -2185,6 +2201,7 @@ fn demo_lab(mode: &str, u: &mut Ui) {
         pll: plls.to_vec(),
         locks: vec![Some(true); 16],
         at: "14:02:31".into(),
+        others: Vec::new(),
     });
     match mode {
         "bench" => {

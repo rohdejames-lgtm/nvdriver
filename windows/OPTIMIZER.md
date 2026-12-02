@@ -23,7 +23,7 @@ on any of this.
 4. **Core.** The application clock goes up NVIDIA's supported list (up to 6 clocks from the default to the max, so at most 5 steps up). Heat or errors end the walk.
 5. **Power.** If heat stopped the core walk, lower power limits are tried at the next clock, which often nets more speed. If not, and the card allows more than its default, higher limits are tried and kept only if they help.
 6. **Pick.** The fastest setting wins. But among settings within 1 point (about 1%) of it, the one with the least power wins, then the lowest memory clock, then the lowest core clock: the same speed for less heat and less stress.
-7. **Soak.** The pick runs 2 minutes (20 in Thorough mode). If it fails, the core and then the memory step down until a soak passes. A failed soak never raises power.
+7. **Soak.** The pick runs 2 minutes (20 in Thorough mode). If it fails, the core and then the memory step down, for up to 4 soaks. A card that had to be cooled at stock keeps its cooled setting only if that passes a soak too; otherwise the run ends at stock. A failed soak never raises power.
 
 ### Score: what "fastest for AI" means
 
