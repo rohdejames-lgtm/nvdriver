@@ -232,8 +232,8 @@ def header_art(card, w, h):
     """The card on a soft warm glow, for the window's dark header."""
     glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     a = Image.new("L", (w, h), 0)
-    ImageDraw.Draw(a).ellipse((w * 0.04, h * 0.10, w * 0.96, h * 0.98), fill=120)
-    glow.putalpha(a.filter(ImageFilter.GaussianBlur(w * 0.09)))
+    ImageDraw.Draw(a).ellipse((w * 0.22, h * 0.30, w * 0.78, h * 0.80), fill=110)
+    glow.putalpha(a.filter(ImageFilter.GaussianBlur(w * 0.07)))
     tint = Image.new("RGBA", (w, h), (201, 168, 106, 255))
     tint.putalpha(glow.getchannel("A"))
     out = Image.new("RGBA", (w, h), (0, 0, 0, 0))

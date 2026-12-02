@@ -490,7 +490,8 @@ mod win {
         }
         let path = save_debug(&format!("debug-{}.txt", file_stamp()));
         update(|u| u.debug_file = path.clone());
-        text.push_str(&format!("\nPress \"Copy debug log\" and paste it to get help. Saved to {path}"));
+        say(&format!("Debug log saved to {path}"));
+        text.push_str("\nPress \"Copy debug log\" and paste it to get help.");
         banner(BannerKind::Fail, "FAIL", &text);
         update(|u| u.busy = false);
     }
@@ -511,7 +512,8 @@ mod win {
                 step(S_CHECK, St::Fail, "failed");
                 let path = save_debug(&format!("debug-{}.txt", file_stamp()));
                 update(|u| u.debug_file = path.clone());
-                banner(BannerKind::Fail, "FAIL", &format!("{e}\nUse Restore stock, then Copy debug log. Saved to {path}"));
+                say(&format!("Debug log saved to {path}"));
+                banner(BannerKind::Fail, "FAIL", &format!("{e}\nUse Restore stock, then Copy debug log."));
             }
         }
         let (tx, rx) = channel();
@@ -544,7 +546,8 @@ mod win {
         } else {
             let path = save_debug(&format!("debug-{}.txt", file_stamp()));
             update(|u| u.debug_file = path.clone());
-            banner(BannerKind::Fail, "FAIL", &format!("Restore did not succeed. Reboot to return stock clocks.\nSaved to {path}"));
+            say(&format!("Debug log saved to {path}"));
+            banner(BannerKind::Fail, "FAIL", "Restore did not succeed. Reboot to return stock clocks.\nPress \"Copy debug log\" and paste it to get help.");
         }
         update(|u| u.busy = false);
     }
@@ -1084,12 +1087,12 @@ mod win {
 
     // Layout at 96 dpi.
     const CW: i32 = 660;
-    const CH: i32 = 690;
+    const CH: i32 = 706;
     const HEADER_H: i32 = 132;
     const STEPS_Y: i32 = 146;
     const ROW_H: i32 = 30;
     const BANNER_Y: i32 = STEPS_Y + ROW_H * STEP_COUNT as i32 + 8;
-    const BANNER_H: i32 = 76;
+    const BANNER_H: i32 = 92;
     const PROGRESS_Y: i32 = BANNER_Y + BANNER_H + 12;
     const LOG_Y: i32 = PROGRESS_Y + 18;
     const BUTTON_Y: i32 = CH - 48;
@@ -1232,7 +1235,9 @@ mod win {
             demo_state(mode);
             unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
             apply_update(hwnd);
-            pump_for(Duration::from_millis(800));
+            pump_for(Duration::from_millis(500));
+            unsafe { RedrawWindow(hwnd, std::ptr::null(), std::ptr::null_mut(), RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN) };
+            pump_for(Duration::from_millis(700));
             let ok = capture(hwnd, path);
             unsafe { DestroyWindow(hwnd) };
             return if ok { 0 } else { 2 };
@@ -1676,7 +1681,7 @@ mod win {
                 u.banner = BannerKind::Fail;
                 u.banner_title = "FAIL".into();
                 u.banner_text = "a card is not at NDIV 78: 31:00.0 · V100-PCIE-32GB · 877.5 MHz (NDIV 65)\nStock clocks were put back.\n\
-                    Press \"Copy debug log\" and paste it to get help. Saved to C:\\ProgramData\\V100Unlock\\debug-20261202-120000.txt"
+                    Press \"Copy debug log\" and paste it to get help."
                     .into();
                 u.progress = 86;
             }
