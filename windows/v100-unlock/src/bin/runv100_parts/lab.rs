@@ -722,7 +722,10 @@ fn load_cli(args: &[String]) -> i32 {
         Ok(g) => {
             let temps = g.limits(Temps { core: DEFAULT_MAX_TEMP, hbm: DEFAULT_MAX_MEM_TEMP });
             // like the optimizer's heat soak: stops early once the temperatures level off
-            let (results, watch) = monitored(&g, Some(Duration::from_secs(secs)), true, temps, crate::gpu::load);
+            let share = tensor_share(tune::Profile::Balanced);
+            let (results, watch) = monitored(&g, Some(Duration::from_secs(secs)), true, temps, |c, d, l, h| {
+                crate::gpu::load(c, d, l, h, share)
+            });
             let (settle, settle_hbm) = watch.settle();
             let mut t = String::new();
             for (card, r) in g.cards.iter().zip(&results) {
@@ -784,6 +787,8 @@ struct WinRig<'a> {
     warmup_s: u64,
     /// The last trial ran too hot: let the card cool before the next.
     was_hot: bool,
+    /// What the load imitates.
+    profile: tune::Profile,
     /// The memory clock the cards are at now.
     ndiv: u8,
     power_w: u32,
@@ -962,7 +967,10 @@ impl tune::Rig for WinRig<'_> {
         // the stock baseline heat-soaks the card: it runs until the
         // temperatures level off, so every later trial starts warm
         let soak_in = phase == tune::Phase::Baseline;
-        let (results, watch) = monitored(self.g, Some(Duration::from_secs(seconds)), soak_in, self.temps, crate::gpu::load);
+        let share = tensor_share(self.profile);
+        let (results, watch) = monitored(self.g, Some(Duration::from_secs(seconds)), soak_in, self.temps, |c, d, l, h| {
+            crate::gpu::load(c, d, l, h, share)
+        });
         if soak_in {
             let s = watch.trace.last().map_or(0.0, |t| t.0);
             say(&format!(
@@ -1103,6 +1111,16 @@ fn detect_models() -> String {
 
 /// Runs the search, then puts every card back to stock. Returns the best
 /// setting found (None: keep the current config).
+/// Share of each load round on tensor math for a profile: the
+/// complement of the score's bandwidth weight, so the heat the trial makes
+/// matches the work it scores.
+fn tensor_share(profile: tune::Profile) -> f64 {
+    1.0 - profile.bandwidth_weight()
+}
+
+/// Start of the optimizer's error when even stock runs too hot.
+const TOO_HOT_AT_STOCK: &str = "too hot at stock";
+
 fn duration_text(seconds: u64) -> String {
     if seconds >= 120 && seconds.is_multiple_of(60) {
         format!("{} min", seconds / 60)
@@ -1156,6 +1174,7 @@ fn run_optimizer(g: &Gpus, opts: &Options) -> Result<Option<(tune::Trial, tune::
         soak_s,
         warmup_s: if opts.thorough { THOROUGH_WARMUP_S } else { WARMUP_S },
         was_hot: false,
+        profile: opts.profile,
         ndiv: stock,
         power_w: power_default,
         core_mhz: core_default,
@@ -1196,6 +1215,16 @@ fn run_optimizer(g: &Gpus, opts: &Options) -> Result<Option<(tune::Trial, tune::
     }
     reset?;
     match result {
+        Err(base) if base.verdict == tune::Verdict::TooHot => Err(format!(
+            "{TOO_HOT_AT_STOCK}: under sustained AI load this card goes over your limits even at stock \
+             and at lower power limits (GPU {} °C, HBM {} on the stock run; limits {} °C and {} °C). \
+             The HBM2 stacks are usually the hot part on a passive V100: more airflow over the card \
+             is needed before any overclock",
+            base.max_temp_c,
+            hbm_text((base.max_mem_temp_c > 0).then_some(base.max_mem_temp_c)),
+            temps.core,
+            temps.hbm
+        )),
         Err(base) => Err(format!("stock settings did not pass ({:?}), so nothing can be tuned", base.verdict)),
         Ok(out) if out.stopped => {
             say("Optimizer stopped. Your saved settings are unchanged.");

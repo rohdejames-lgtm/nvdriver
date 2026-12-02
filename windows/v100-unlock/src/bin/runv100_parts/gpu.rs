@@ -609,11 +609,23 @@ fn median(mut v: Vec<f64>) -> f64 {
 /// Share of the free memory the optimizer's memory test covers.
 const TEST_SHARE: f64 = 0.80;
 
-pub fn load(cuda: &Cuda, dev: &Device, live: &Live, stop: &AtomicBool) -> Result<LoadOut, String> {
+/// The load. `tensor_share` is the share of each round spent on tensor
+/// math (the rest is the memory write + read pass), so the heat and power
+/// match the work the optimizer tunes for: LLM decode is mostly memory
+/// reads, training mostly tensor math.
+pub fn load(cuda: &Cuda, dev: &Device, live: &Live, stop: &AtomicBool, tensor_share: f64) -> Result<LoadOut, String> {
     let mut k = Kernels::new(cuda, dev)?;
     let bytes = k.take_memory(TEST_SHARE)?;
+    // time one memory pass to size the tensor part of a round
+    k.fill(0)?; // warm up
+    let t0 = Instant::now();
+    k.fill(0)?;
+    k.check(0)?;
+    let memory_ms = (t0.elapsed().as_secs_f64() * 1e3).max(5.0);
+    let share = tensor_share.clamp(0.1, 0.9);
+    let tensor_ms = (memory_ms * share / (1.0 - share)).clamp(10.0, 600.0);
     let mma_work = k.mma_grid as f64 * 8.0 * 4.0 * MMA_FLOPS;
-    let iters = k.calibrate(|k, n| k.mma(n), mma_work, 60.0)?;
+    let iters = k.calibrate(|k, n| k.mma(n), mma_work, tensor_ms)?;
 
     let start = Instant::now();
     let (mut bw, mut tc) = (Vec::new(), Vec::new());

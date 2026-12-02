@@ -55,13 +55,41 @@ A trial fails on any of:
 
 ### Judging heat on short trials
 
-A 25-second trial on an air-cooled passive card ends long before the card stops warming up. Judging only the hottest reading lets a setting pass that would overheat ten minutes later. RunV100 fits the temperature trace to the first-order heating curve, `T(t) = T∞ − (T∞ − T₀)·e^(−t/τ)`, and judges the predicted end temperature T∞:
+A passive V100 under an aftermarket fan heats slowly. In the first hardware
+run (60 s at stock) the GPU went 43 → 64 °C and the HBM2 45 → 73 °C, and both
+were still rising in a straight line at the end. A 25-second trial on a cold
+card says almost nothing about where it ends up. RunV100 handles that three
+ways:
 
-- The later two-thirds of the run are split into three windows.
-- The ratio of successive rises gives `e^(−Δ/τ)`.
-- The ratio is capped at 0.9 and the predicted rise at 25 °C, so one noisy window can't predict a runaway.
+1. **Heat soak first.** The stock baseline keeps running until the
+   temperatures level off: over the last 30 s, the GPU rose less than 1 °C
+   and the HBM less than 1.5 °C. It stops there or after 5 minutes (10 in
+   Thorough mode). Every later trial starts warm, like long use does, and
+   there is no cool-down between trials unless one ran too hot.
+2. **Extrapolate only when the curve is clear.** Each trial's trace is fitted
+   to the first-order heating curve `T(t) = T∞ − (T∞ − T₀)·e^(−t/τ)`
+   (three windows over the later two-thirds; the ratio of successive rises
+   is `e^(−Δ/τ)`). The predicted end temperature T∞ is judged against the
+   limit only when the curve is visibly bending: a ratio of 0.85 or less,
+   and at most 25 °C of predicted rise. A rise that is still a straight line
+   is not extrapolated, because that would be a guess.
+3. **The soak proves it.** The pick runs 2 minutes (20 in Thorough mode) with
+   the limits enforced on the live readings.
 
-The same applies to HBM, which has its own limit (default 85 °C, kept 3 °C under the card's own HBM maximum when NVML reports one). The soak is the final proof.
+HBM2 has its own limit: default 85 °C, kept 3 °C under the card's own HBM
+maximum when NVML reports one. On the test V100-PCIE-32GB that maximum is
+85 °C, so the working limit is 82 °C. The HBM runs hotter than the GPU on
+that card, so on air the HBM limit is the one that binds.
+
+### The load matches the work
+
+Each round is one memory write and read pass plus a block of tensor math.
+The tensor share follows the profile: 25% for LLMs, 50% balanced, 75% for
+training. Heat and power then match the work being tuned for. LLM decode
+is a memory stream at moderate power; training holds the tensor cores at
+the power limit. A setting found for chat is not assumed safe for
+training, and the reverse. In the first hardware run, the balanced mix
+averaged 148 W and never reached the 250 W power limit.
 
 ## How it compares
 
@@ -93,5 +121,14 @@ Nothing we found searches HBM clock, core clock and power limit together on a V1
 ## Hardware status
 
 - **Verified on a V100-PCIE-32GB (Windows, 582 driver):** the stock benchmark: 812 GB/s copies, 105.8 TFLOPS FP16 tensor, 14.0 TFLOPS FP32.
-- **Built, but its first hardware run is pending:** the new load (memory test over most of the memory, read bandwidth, throttle reasons, temperature prediction). The hidden `RunV100 --load <file> [seconds]` mode runs it at the current settings and changes nothing.
+- **First hardware run of the optimizer's load, at stock (60 s, `RunV100 --load`):**
+  - Memory test: 26.9 GB written and checked 549 times with no wrong word.
+  - Read bandwidth 869 GB/s (copies: 812 GB/s); tensor 105.8 TFLOPS with every result checked.
+  - HBM temperature reported; no protective throttling; average 148 W.
+  - Temperatures were still rising, which led to the heat-soak design above.
+- **Second run, with the heat soak (`--load`, up to 300 s, default limits):**
+  - At stock the HBM2 went 52 → 83 °C in 71 s and crossed the 82 °C working limit while still climbing about 0.25 °C/s. The GPU was at 72 °C.
+  - Average power was only 151 W of the 250 W limit, and NVIDIA reported no throttling.
+  - On this card's current cooling, sustained memory-heavy AI work keeps the HBM2 near NVIDIA's own 85 °C maximum even at stock. The optimizer therefore treats it as too hot at stock: power steps start under the 151 W the card actually drew, and if nothing fits, the run stays at stock and says that the HBM needs more airflow.
+  - The HBM overclock itself was not tried on this card.
 - **Not yet run on hardware:** the optimizer's raised clocks, because Windows test signing is off on the test PC, so the helper driver cannot load. SXM2, FHHL and V100S detection follows the PCI ID table but has not been tried on those cards.

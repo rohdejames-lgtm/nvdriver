@@ -6,7 +6,8 @@
 //! 0. Cooling: if stock itself runs over the temperature limit (common with
 //!    air coolers on a passive card), the power limit steps down until the
 //!    card stays under it, and the search starts from there instead of
-//!    giving up.
+//!    giving up. The steps start just under the power the card actually
+//!    drew, not under the limit it never reached.
 //! 1. Memory: HBM2 NDIV up the ladder (65, 69, 72, 75, 78, 80, 82) at stock
 //!    core clock. At the first failure the gap to the last good step is
 //!    walked one NDIV (13.5 MHz) at a time to find the exact edge. If the
@@ -307,7 +308,12 @@ pub fn optimize(
         Verdict::Pass => base,
         Verdict::TooHot => {
             let mut found = None;
-            let mut power = base.setting.power_w;
+            // A limit above what the card draws changes nothing: start one
+            // step under the power it actually used. (On a V100 PCIe the
+            // memory-heavy load draws about 150 W of its 250 W limit, and it
+            // is the HBM2 that runs hot.)
+            let drawn = (base.avg_power_w.max(0.0) as u32 / POWER_STEP_W + 1) * POWER_STEP_W;
+            let mut power = base.setting.power_w.min(drawn);
             while power >= limits.power_min_w + POWER_STEP_W {
                 power -= POWER_STEP_W;
                 let t = run(rig, Setting { power_w: power, ..base.setting }, Phase::Power, &mut trials, Some(&base));
@@ -701,6 +707,34 @@ mod tests {
         assert_eq!(out.baseline.setting, limits().stock(), "scores stay relative to stock's own speed");
         let cooled = rig.log.iter().position(|(s, p)| *p == Phase::Power && s.power_w == 150).unwrap();
         assert!(rig.log[cooled + 1..].iter().all(|(s, _)| s.power_w <= 150), "never back to the hot power limit");
+    }
+
+    #[test]
+    fn cooling_starts_under_the_power_the_card_actually_draws() {
+        struct Draws150(Vec<Setting>);
+        impl Rig for Draws150 {
+            fn trial(&mut self, s: Setting, _: Phase) -> Trial {
+                self.0.push(s);
+                let power = (s.power_w as f64).min(151.4);
+                Trial {
+                    setting: s,
+                    verdict: if power > 130.0 { Verdict::TooHot } else { Verdict::Pass },
+                    bandwidth_gbs: 870.0,
+                    tensor_tflops: 105.0 * power / 151.4,
+                    max_temp_c: 70,
+                    max_mem_temp_c: 83,
+                    settle_temp_c: 0,
+                    settle_mem_temp_c: 0,
+                    avg_power_w: power,
+                    avg_core_mhz: 1380.0,
+                }
+            }
+        }
+        let mut rig = Draws150(Vec::new());
+        let lim = Limits { ndivs: vec![65], cores: vec![1230], ..limits() };
+        let out = optimize(&mut rig, &lim, &mut |_, _, _| {}).unwrap();
+        assert_eq!(rig.0[1].power_w, 150, "first step is under the 151 W drawn, not 225 W");
+        assert_eq!(out.best.setting.power_w, 125);
     }
 
     #[test]

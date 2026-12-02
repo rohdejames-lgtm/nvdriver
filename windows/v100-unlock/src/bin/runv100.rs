@@ -606,6 +606,19 @@ mod win {
                         });
                     }
                     Ok(None) => step(S_OPT, St::Skip, "stopped"),
+                    Err(e) if e.starts_with(TOO_HOT_AT_STOCK) => {
+                        // not a fault, but no overclock either: this run stays at stock
+                        say(&format!("Optimizer: {e}."));
+                        say("For this run the memory, core and power stay at stock; RunV100.cfg is unchanged.");
+                        cfg.ndiv = stock_ndiv() as u32;
+                        cfg.core_mhz = 0;
+                        cfg.power_w = 0;
+                        step(S_OPT, St::Skip, "too hot even at stock");
+                        update(|u| {
+                            u.steps[S_CLOCK].0 = clock_label(cfg.ndiv);
+                            u.subtitle = "Kept at stock: the card runs too hot under sustained load".into();
+                        });
+                    }
                     Err(e) => return Err((S_OPT, format!("optimizer: {e}"), true)),
                 }
             }
