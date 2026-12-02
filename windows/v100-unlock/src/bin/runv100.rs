@@ -119,6 +119,8 @@ mod win {
             Some("--bench") => return bench_cli(&args[1..]),
             Some("--load") => return load_cli(&args[1..]),
             Some("--efficiency") => return efficiency_cli(&args[1..]),
+            Some("--apply-saved") => return apply_saved_cli(),
+            Some("--autostart") => return autostart_cli(&args[1..]),
             Some("--conflicts") => {
                 let found = conflicting_programs();
                 let text = if found.is_empty() { "none\r\n".to_string() } else { format!("{}\r\n", found.join("\r\n")) };
@@ -350,6 +352,7 @@ mod win {
             l.max_temp = cfg.max_temp;
             l.max_mem_temp = cfg.max_mem_temp;
             l.profile = cfg.profile;
+            l.depth = cfg.depth;
             l.sync_temp = true;
             l.sync_mem = true;
         });
@@ -664,7 +667,17 @@ mod win {
                             cfg.max_temp = opts.max_temp;
                             cfg.max_mem_temp = opts.max_mem_temp;
                             cfg.profile = opts.profile;
-                            if no_helper() {
+                            cfg.depth = opts.depth;
+                            let every_start = ask(&format!(
+                                "Apply these settings automatically at every startup?\n\n\
+                                 No test is run then: the saved power limit ({}) and core clock ({}) are set about a minute after Windows starts.{}\n\n\
+                                 Yes: at every startup.\nNo: {}.",
+                                if cfg.power_w > 0 { format!("{} W", cfg.power_w) } else { "stock".into() },
+                                if cfg.core_mhz > 0 { format!("{} MHz", cfg.core_mhz) } else { "stock".into() },
+                                if s.ndiv != stock.ndiv { " The memory clock is applied by RunV100 itself, not at startup." } else { "" },
+                                if no_helper() { "only until the next reboot" } else { "saved, applied when you run RunV100" }
+                            ));
+                            if no_helper() && !every_start {
                                 // found with the memory at stock: a later full run (with
                                 // test signing) searches again with the memory included
                                 say("Applied for this session only (until reboot); RunV100.cfg is unchanged.");
@@ -673,6 +686,11 @@ mod win {
                                     Ok(path) => say(&format!("Saved to {path} (the old file is RunV100.cfg.bak)")),
                                     Err(e) => say(&format!("Could not save RunV100.cfg ({e}); using the result for this run only")),
                                 }
+                            }
+                            let text = cfg.text(" (applied at every startup by RunV100 --apply-saved)");
+                            match set_autostart(if every_start { Some(text.as_str()) } else { None }) {
+                                Ok(t) => say(&format!("Startup: {t}")),
+                                Err(e) => say(&format!("Startup task not changed: {e}")),
                             }
                             step(S_OPT, St::Ok, &if opts.profile.per_watt() { format!("work per watt {score:.0}%") } else { format!("AI score {score:.0}") });
                             update(|u| {
@@ -1008,6 +1026,8 @@ mod win {
         max_mem_temp: u32,
         /// What the optimizer tunes for.
         profile: tune::Profile,
+        /// The optimizer's search depth, 1..10.
+        depth: u8,
     }
 
     const CONFIG_HELP: &str = "# ndiv: HBM2 clock = 13.5 MHz x ndiv. 65 = stock 877.5 MHz, 72 = 972,\r\n\
@@ -1024,12 +1044,12 @@ mod win {
             let text = match std::fs::read_to_string(&path) {
                 Ok(text) => text,
                 Err(_) => {
-                    let default = Config { ndiv: DEFAULT_NDIV, core_mhz: 0, power_w: 0, max_temp: DEFAULT_MAX_TEMP, max_mem_temp: DEFAULT_MAX_MEM_TEMP, profile: tune::Profile::Balanced }.text("");
+                    let default = Config { ndiv: DEFAULT_NDIV, core_mhz: 0, power_w: 0, max_temp: DEFAULT_MAX_TEMP, max_mem_temp: DEFAULT_MAX_MEM_TEMP, profile: tune::Profile::Balanced, depth: tune::Depth::DEFAULT }.text("");
                     let _ = std::fs::write(&path, &default);
                     default
                 }
             };
-            let mut cfg = Config { ndiv: DEFAULT_NDIV, core_mhz: 0, power_w: 0, max_temp: DEFAULT_MAX_TEMP, max_mem_temp: DEFAULT_MAX_MEM_TEMP, profile: tune::Profile::Balanced };
+            let mut cfg = Config { ndiv: DEFAULT_NDIV, core_mhz: 0, power_w: 0, max_temp: DEFAULT_MAX_TEMP, max_mem_temp: DEFAULT_MAX_MEM_TEMP, profile: tune::Profile::Balanced, depth: tune::Depth::DEFAULT };
             for line in text.lines() {
                 let line = line.trim();
                 if line.is_empty() || line.starts_with('#') {
@@ -1057,6 +1077,8 @@ mod win {
                     "power_w" if value == 0 || (100..=400).contains(&value) => cfg.power_w = value,
                     "max_temp" if (MIN_TEMP..=MAX_TEMP).contains(&value) => cfg.max_temp = value,
                     "max_mem_temp" if (MIN_TEMP..=MAX_MEM_TEMP).contains(&value) => cfg.max_mem_temp = value,
+                    "depth" if (1..=10).contains(&value) => cfg.depth = value as u8,
+                    "depth" => return Err(format!("{}: depth must be 1..10", path.display())),
                     "ndiv" => return Err(format!("{}: ndiv must be 60..82", path.display())),
                     "core_mhz" => return Err(format!("{}: core_mhz must be 0 or 500..1600", path.display())),
                     "power_w" => return Err(format!("{}: power_w must be 0 or 100..400", path.display())),
@@ -1068,8 +1090,8 @@ mod win {
                 }
             }
             dbg(&format!(
-                "config {}: ndiv={} core_mhz={} power_w={} max_temp={} max_mem_temp={} profile={}",
-                path.display(), cfg.ndiv, cfg.core_mhz, cfg.power_w, cfg.max_temp, cfg.max_mem_temp, cfg.profile.key()
+                "config {}: ndiv={} core_mhz={} power_w={} max_temp={} max_mem_temp={} profile={} depth={}",
+                path.display(), cfg.ndiv, cfg.core_mhz, cfg.power_w, cfg.max_temp, cfg.max_mem_temp, cfg.profile.key(), cfg.depth
             ));
             Ok(cfg)
         }
@@ -1089,8 +1111,10 @@ mod win {
                  # profile: what the optimizer tunes for: llm (chat, text generation),\r\n\
                  # balanced, training (training, fine-tuning, image generation),\r\n\
                  # or efficient (the most LLM work per watt: lower power, cooler).\r\n\
-                 profile={}\r\n",
-                self.ndiv, self.core_mhz, self.power_w, self.max_temp, self.max_mem_temp, self.profile.key()
+                 profile={}\r\n\
+                 # depth: how long and finely the optimizer searches, 1 (fast) to 10 (slow, most in depth).\r\n\
+                 depth={}\r\n",
+                self.ndiv, self.core_mhz, self.power_w, self.max_temp, self.max_mem_temp, self.profile.key(), self.depth
             )
         }
 

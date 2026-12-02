@@ -96,6 +96,9 @@ pub enum Phase {
     Memory,
     Core,
     Power,
+    /// A top candidate measured again, so the pick is not decided by one
+    /// lucky (or unlucky) run.
+    Confirm,
     Soak,
 }
 
@@ -181,6 +184,57 @@ pub struct Limits {
     pub power_default_w: u32,
     pub power_min_w: u32,
     pub power_max_w: u32,
+    /// Efficiency profile: after the 25 W walk, limits this far apart are
+    /// tried around the best one (25 = no refinement).
+    pub fine_step_w: u32,
+    /// The top candidates measured once more before the pick (0 = none).
+    pub confirm: usize,
+}
+
+/// How long and how finely a search runs, from depth 1 (fast) to 10 (slow,
+/// most in depth). Depth 3 is the old quick search, 9 the old thorough one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Depth {
+    pub level: u8,
+    /// Seconds per trial.
+    pub trial_s: u64,
+    /// Seconds of the final soak.
+    pub soak_s: u64,
+    /// The longest the stock heat soak runs.
+    pub warmup_s: u64,
+    /// Core clocks on the ladder, the default included.
+    pub cores: usize,
+    /// See [`Limits::fine_step_w`].
+    pub fine_step_w: u32,
+    /// See [`Limits::confirm`].
+    pub confirm: usize,
+}
+
+impl Depth {
+    pub const DEFAULT: u8 = 3;
+
+    pub fn of(level: u8) -> Depth {
+        let level = level.clamp(1, 10);
+        let i = level as usize - 1;
+        Depth {
+            level,
+            trial_s: [15, 20, 25, 30, 40, 50, 60, 90, 120, 180][i],
+            soak_s: [60, 90, 120, 240, 300, 600, 900, 1200, 1500, 1800][i],
+            warmup_s: [180, 240, 300, 300, 360, 420, 480, 600, 720, 900][i],
+            cores: [3, 4, 6, 6, 6, 7, 8, 10, 12, 16][i],
+            fine_step_w: [25, 25, 25, 10, 10, 10, 5, 5, 5, 5][i],
+            confirm: [0, 0, 0, 0, 1, 2, 2, 3, 3, 4][i],
+        }
+    }
+
+    /// A rough run time in minutes for a search that walks `memory_steps`
+    /// memory clocks (0 when the memory stays at stock).
+    pub fn minutes(&self, memory_steps: usize, per_watt: bool) -> u64 {
+        let power = 3 + if per_watt && self.fine_step_w < POWER_STEP_W { 2 * (POWER_STEP_W / self.fine_step_w - 1) as usize } else { 0 };
+        let trials = memory_steps + (self.cores - 1) + power + self.confirm;
+        // trials plus a little time to apply each setting
+        (self.warmup_s + trials as u64 * (self.trial_s + 8) + self.soak_s).div_ceil(60)
+    }
 }
 
 /// Power steps tried in phase 3.
@@ -481,6 +535,31 @@ pub fn optimize(
                 _ => break,
             }
         }
+        // refine: finer limits on both sides of the best 25 W step
+        if limits.fine_step_w > 0 && limits.fine_step_w < POWER_STEP_W {
+            let center = best.setting.power_w;
+            let top = best.setting.power_w.max(drawn.min(start.setting.power_w));
+            let mut k = 1;
+            while k * limits.fine_step_w < POWER_STEP_W {
+                for p in [center.saturating_sub(k * limits.fine_step_w), center + k * limits.fine_step_w] {
+                    if p < limits.power_min_w || p > top || trials.iter().any(|t| t.setting == Setting { power_w: p, ..best.setting }) {
+                        continue;
+                    }
+                    let t = run(rig, Setting { power_w: p, ..best.setting }, Phase::Power, &mut trials, Some(&reference));
+                    match t.verdict {
+                        Verdict::Pass => {
+                            eligible.push(t);
+                            if better(&t, &best) {
+                                best = t;
+                            }
+                        }
+                        Verdict::Stopped => return done(best, trials, true),
+                        _ => {}
+                    }
+                }
+                k += 1;
+            }
+        }
     } else if let Some(core) = too_hot_at {
         let mut power = best.setting.power_w;
         for _ in 0..POWER_STEPS {
@@ -523,10 +602,33 @@ pub fn optimize(
         }
     }
 
-    // 4. pick: the cheapest of the settings as fast as the fastest
+    // 4. confirm: the top candidates run once more; the pick then uses
+    // each setting's average, and a setting that fails its rerun is out
+    if limits.confirm > 0 {
+        let mut ranked: Vec<Trial> = Vec::new();
+        for t in &eligible {
+            if !ranked.iter().any(|r| r.setting == t.setting) {
+                ranked.push(*t);
+            }
+        }
+        ranked.sort_by(|a, b| sc(b).total_cmp(&sc(a)));
+        for c in ranked.into_iter().take(limits.confirm) {
+            let t = run(rig, c.setting, Phase::Confirm, &mut trials, Some(&reference));
+            match t.verdict {
+                Verdict::Pass => eligible.push(t),
+                Verdict::Stopped => return done(best, trials, true),
+                _ => eligible.retain(|e| e.setting != c.setting),
+            }
+        }
+        if eligible.is_empty() {
+            eligible.push(start);
+        }
+    }
+
+    // 5. pick: the cheapest of the settings as fast as the fastest
     let pick = pick(&eligible, |t| sc(t)).unwrap_or(best);
 
-    // 5. soak, stepping down until one passes
+    // 6. soak, stepping down until one passes
     let mut candidate = pick.setting;
     for _ in 0..SOAK_ATTEMPTS {
         if candidate == start.setting && start.setting == base.setting {
@@ -563,13 +665,28 @@ pub fn optimize(
 /// Among `passed`, the fastest by `score`, except that any within
 /// [`EFFICIENT_WITHIN`] of it with less power, then a lower memory clock,
 /// then a lower core clock is preferred.
+///
+/// A setting measured more than once counts with its average score, and
+/// the trial returned for it is its latest.
 pub fn pick(passed: &[Trial], score: impl Fn(&Trial) -> f64) -> Option<Trial> {
-    let top = passed.iter().map(&score).fold(f64::MIN, f64::max);
-    passed
+    let mut groups: Vec<(Trial, f64, u32)> = Vec::new(); // (latest, sum, count)
+    for t in passed {
+        match groups.iter_mut().find(|g| g.0.setting == t.setting) {
+            Some(g) => {
+                g.0 = *t;
+                g.1 += score(t);
+                g.2 += 1;
+            }
+            None => groups.push((*t, score(t), 1)),
+        }
+    }
+    let mean = |g: &(Trial, f64, u32)| g.1 / g.2 as f64;
+    let top = groups.iter().map(mean).fold(f64::MIN, f64::max);
+    groups
         .iter()
-        .filter(|t| score(t) >= top - EFFICIENT_WITHIN)
-        .min_by_key(|t| (t.setting.power_w, t.setting.ndiv, t.setting.core_mhz))
-        .copied()
+        .filter(|g| mean(g) >= top - EFFICIENT_WITHIN)
+        .min_by_key(|g| (g.0.setting.power_w, g.0.setting.ndiv, g.0.setting.core_mhz))
+        .map(|g| g.0)
 }
 
 /// One notch down: core clock first, then memory, then power: a raised
@@ -629,6 +746,8 @@ mod tests {
         /// Draws power by its clocks (as a memory-heavy load does, under
         /// the limit) instead of always sitting at the limit.
         draws: bool,
+        /// Settings with this memory clock fail when measured again.
+        confirm_fails_ndiv: Option<u8>,
     }
 
     impl Fake {
@@ -642,6 +761,7 @@ mod tests {
                 stop_after: None,
                 soak_fails: 0,
                 draws: false,
+                confirm_fails_ndiv: None,
             }
         }
     }
@@ -666,6 +786,9 @@ mod tests {
             } else {
                 Verdict::Pass
             };
+            if phase == Phase::Confirm && self.confirm_fails_ndiv == Some(s.ndiv) {
+                verdict = Verdict::Errors;
+            }
             if phase == Phase::Soak && self.soak_fails > 0 && verdict == Verdict::Pass {
                 self.soak_fails -= 1;
                 verdict = Verdict::Errors;
@@ -713,6 +836,8 @@ mod tests {
             power_default_w: 250,
             power_min_w: 100,
             power_max_w: 250,
+            fine_step_w: POWER_STEP_W,
+            confirm: 0,
         }
     }
 
@@ -964,6 +1089,89 @@ mod tests {
         let tried: Vec<u32> = rig.0.iter().map(|s| s.power_w).collect();
         assert!(tried.contains(&150) && tried.contains(&125), "kept going past 150 W: {tried:?}");
         assert!(out.best.setting.power_w < 150, "a real cut was kept: {:?}", out.best.setting);
+    }
+
+    #[test]
+    fn depth_goes_from_fast_to_most_in_depth() {
+        assert_eq!(Depth::of(0), Depth::of(1));
+        assert_eq!(Depth::of(11), Depth::of(10));
+        let all: Vec<Depth> = (1..=10).map(Depth::of).collect();
+        for w in all.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            assert!(b.trial_s > a.trial_s && b.soak_s >= a.soak_s && b.warmup_s >= a.warmup_s);
+            assert!(b.cores >= a.cores && b.confirm >= a.confirm && b.fine_step_w <= a.fine_step_w);
+            assert!(b.minutes(6, true) > a.minutes(6, true));
+        }
+        // depth 3 is the old quick search
+        let d = Depth::of(Depth::DEFAULT);
+        assert_eq!((d.trial_s, d.soak_s, d.warmup_s, d.cores, d.fine_step_w, d.confirm), (25, 120, 300, 6, POWER_STEP_W, 0));
+    }
+
+    #[test]
+    fn a_deeper_efficiency_search_refines_the_power_limit() {
+        let lim = Limits { profile: Profile::Efficient, cores: vec![1230], ..limits() };
+        let mut coarse = Plateau(Vec::new());
+        let quick = optimize(&mut coarse, &lim, &mut |_, _, _| {}).unwrap();
+        let mut fine = Plateau(Vec::new());
+        let lim = Limits { fine_step_w: 5, ..lim };
+        let deep = optimize(&mut fine, &lim, &mut |_, _, _| {}).unwrap();
+        let tried: Vec<u32> = fine.0.iter().map(|s| s.power_w).collect();
+        assert!(tried.iter().any(|p| p % POWER_STEP_W != 0), "finer limits were tried: {tried:?}");
+        assert!(tried.iter().filter(|&&p| p != 250).all(|&p| p >= lim.power_min_w && p <= 175), "{tried:?}");
+        let sc = |o: &Outcome| score_for(&o.best, &o.baseline, Profile::Efficient);
+        assert!(sc(&deep) >= sc(&quick), "{} < {}", sc(&deep), sc(&quick));
+        let mut seen = Vec::new();
+        for s in fine.0.iter().filter(|s| s.ndiv == 65 && s.power_w != 250) {
+            seen.push(*s);
+        }
+        let soak = seen.pop(); // the soak repeats the pick
+        assert!(soak.is_some());
+        for (i, a) in seen.iter().enumerate() {
+            assert!(!seen[i + 1..].contains(a), "no power limit is measured twice: {seen:?}");
+        }
+    }
+
+    #[test]
+    fn confirm_reruns_the_top_settings_and_drops_one_that_fails() {
+        let mut rig = Fake::new();
+        rig.draws = true;
+        let lim = Limits { profile: Profile::Efficient, confirm: 2, ..limits() };
+        let first = optimize(&mut rig, &lim, &mut |_, _, _| {}).unwrap();
+        let confirmed: Vec<Setting> = rig.log.iter().filter(|(_, p)| *p == Phase::Confirm).map(|(s, _)| *s).collect();
+        assert_eq!(confirmed.len(), 2);
+        assert_ne!(confirmed[0], confirmed[1]);
+        assert!(confirmed.contains(&first.best.setting), "the winner was measured twice");
+
+        // the same search where every top candidate fails its rerun
+        let mut rig = Fake::new();
+        rig.draws = true;
+        rig.confirm_fails_ndiv = Some(first.best.setting.ndiv);
+        let out = optimize(&mut rig, &lim, &mut |_, _, _| {}).unwrap();
+        assert!(!rig.log.iter().any(|(s, p)| *p == Phase::Soak && s.ndiv == first.best.setting.ndiv && confirmed.contains(s)));
+        assert_ne!(out.best.setting, first.best.setting);
+    }
+
+    #[test]
+    fn the_pick_averages_a_setting_measured_twice() {
+        let mk = |power_w: u32, bw: f64| Trial {
+            setting: Setting { ndiv: 65, core_mhz: 1230, power_w },
+            verdict: Verdict::Pass,
+            bandwidth_gbs: bw,
+            tensor_tflops: 90.0,
+            max_temp_c: 60,
+            max_mem_temp_c: 0,
+            settle_temp_c: 60,
+            settle_mem_temp_c: 0,
+            avg_power_w: power_w as f64,
+            avg_core_mhz: 1230.0,
+        };
+        let score = |t: &Trial| 100.0 * t.bandwidth_gbs / 800.0;
+        let lucky = mk(200, 900.0); // 112.5, then 100 on its rerun
+        let rerun = mk(200, 800.0);
+        let steady = mk(225, 860.0); // 107.5
+        assert_eq!(pick(&[lucky, steady], score).unwrap().setting, lucky.setting);
+        assert_eq!(pick(&[lucky, steady, rerun], score).unwrap().setting, steady.setting);
+        assert_eq!(pick(&[lucky, rerun], score).unwrap().bandwidth_gbs, 800.0, "the latest trial of a setting");
     }
 
     #[test]

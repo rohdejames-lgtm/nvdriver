@@ -41,20 +41,13 @@ const MAX_TEMP: u32 = 87;
 const DEFAULT_MAX_TEMP: u32 = 83;
 const DEFAULT_MAX_MEM_TEMP: u32 = 85;
 const MAX_MEM_TEMP: u32 = 95;
-/// Seconds per optimizer step and for the final soak: quick and thorough.
-const TRIAL_S: u64 = 25;
-const SOAK_S: u64 = 120;
-const THOROUGH_TRIAL_S: u64 = 120;
-const THOROUGH_SOAK_S: u64 = 1200;
-/// The longest the stock heat soak runs before the first raised setting.
-const WARMUP_S: u64 = 300;
-const THOROUGH_WARMUP_S: u64 = 600;
 
 struct Lab {
     mode: LabMode,
     bench: bool,
     optimize: bool,
-    thorough: bool,
+    /// Search depth, 1 (fast) to 10 (slow, most in depth): see tune::Depth.
+    depth: u8,
     /// What the optimizer tunes for.
     profile: tune::Profile,
     max_temp: u32,
@@ -95,7 +88,7 @@ const fn new_lab() -> Lab {
         mode: LabMode::Options,
         bench: false,
         optimize: false,
-        thorough: false,
+        depth: tune::Depth::DEFAULT,
         profile: tune::Profile::Balanced,
         max_temp: DEFAULT_MAX_TEMP,
         max_mem_temp: DEFAULT_MAX_MEM_TEMP,
@@ -147,7 +140,7 @@ fn stop_requested() -> bool {
 struct Options {
     bench: bool,
     optimize: bool,
-    thorough: bool,
+    depth: u8,
     profile: tune::Profile,
     max_temp: u32,
     max_mem_temp: u32,
@@ -175,7 +168,7 @@ fn wait_for_start() -> Options {
                 return Options {
                     bench: u.lab.bench,
                     optimize: u.lab.optimize,
-                    thorough: u.lab.thorough,
+                    depth: u.lab.depth,
                     profile: u.lab.profile,
                     max_temp: u.lab.max_temp,
                     max_mem_temp: u.lab.max_mem_temp,
@@ -802,7 +795,7 @@ fn load_cli(args: &[String]) -> i32 {
     }
 }
 
-/// `RunV100 --efficiency [file] [thorough]`: the efficiency search (most LLM
+/// `RunV100 --efficiency [file] [depth 1-10]`: the efficiency search (most LLM
 /// work per watt) with the memory clock at stock, so it needs only NVML and
 /// no helper driver or test signing. Power and clocks go back to stock
 /// afterwards and nothing is saved: it reports what would be kept. Writes
@@ -810,11 +803,16 @@ fn load_cli(args: &[String]) -> i32 {
 /// data folder). Exit 0 when a setting was found, 2 otherwise.
 fn efficiency_cli(args: &[String]) -> i32 {
     let path = args.first().cloned().unwrap_or_else(|| data_dir().join("efficiency.txt").display().to_string());
-    let thorough = args.iter().skip(1).any(|a| a.eq_ignore_ascii_case("thorough"));
+    // a depth number, or the old word "thorough" (depth 9)
+    let depth = match args.get(1).map(|a| a.trim().to_ascii_lowercase()) {
+        Some(a) if a == "thorough" => 9,
+        Some(a) => a.parse::<u8>().map(|d| d.clamp(1, 10)).unwrap_or(tune::Depth::DEFAULT),
+        None => tune::Depth::DEFAULT,
+    };
     let opts = Options {
         bench: false,
         optimize: true,
-        thorough,
+        depth,
         profile: tune::Profile::Efficient,
         max_temp: DEFAULT_MAX_TEMP,
         max_mem_temp: DEFAULT_MAX_MEM_TEMP,
@@ -883,12 +881,27 @@ fn setting_text(s: &tune::Setting) -> String {
     format!("memory {} MHz (NDIV {}), core {} MHz, {} W", mhz(s.ndiv as u32), s.ndiv, s.core_mhz, s.power_w)
 }
 
+/// "depth 3 of 10 (25 s steps, 2 min soak, about 20 min)" for the log.
+fn depth_text(d: &tune::Depth, memory: bool, per_watt: bool) -> String {
+    format!(
+        "depth {} of 10 ({} steps, {} soak, {} core clocks, {} W fine power steps, {} reruns, about {} min)",
+        d.level,
+        duration_text(d.trial_s),
+        duration_text(d.soak_s),
+        d.cores,
+        d.fine_step_w,
+        d.confirm,
+        d.minutes(if memory { 6 } else { 0 }, per_watt)
+    )
+}
+
 fn phase_name(p: tune::Phase) -> &'static str {
     match p {
         tune::Phase::Baseline => "Stock",
         tune::Phase::Memory => "Memory",
         tune::Phase::Core => "Core",
         tune::Phase::Power => "Power",
+        tune::Phase::Confirm => "Confirm",
         tune::Phase::Soak => "Soak",
     }
 }
@@ -1028,6 +1041,7 @@ impl tune::Rig for WinRig<'_> {
             tune::Phase::Power if self.profile.per_watt() => format!("trying a {} W power limit for more work per watt", s.power_w),
             tune::Phase::Power if s.power_w < self.power_default => format!("trying a {} W power limit to stay under the temperature limits", s.power_w),
             tune::Phase::Power => format!("trying a {} W power limit for more speed", s.power_w),
+            tune::Phase::Confirm => "measuring a top candidate again to be sure".to_string(),
             tune::Phase::Soak => "proving the best setting holds".to_string(),
         };
         step(S_OPT, St::Busy, &format!("trial {}: {doing}", self.trials));
@@ -1231,20 +1245,23 @@ fn run_optimizer(g: &Gpus, opts: &Options, memory: bool) -> Result<Option<(tune:
     let (power_min, power_max, power_default, _) =
         g.nvml.power_limits(g.cards[0].nvml).ok_or("NVML cannot read the power limits")?;
     let (core_default, supported) = g.nvml.core_clocks(g.cards[0].nvml).ok_or("NVML cannot read the supported core clocks")?;
+    let depth = tune::Depth::of(opts.depth);
     let limits = tune::Limits {
         profile: opts.profile,
         ndivs: if memory { tune::Limits::ndiv_ladder(stock) } else { vec![stock] },
-        cores: tune::core_ladder(&supported, core_default, 6),
+        cores: tune::core_ladder(&supported, core_default, depth.cores),
         power_default_w: power_default,
         power_min_w: power_min,
         power_max_w: power_max,
+        fine_step_w: depth.fine_step_w,
+        confirm: depth.confirm,
     };
     say(&format!(
         "Optimizer for {}: max GPU {} °C, HBM {} °C, {}. Memory NDIV {:?} (stock {stock}), core {:?} MHz, power {power_min}..{power_max} W (default {power_default} W)",
         opts.profile.label(),
         temps.core,
         temps.hbm,
-        if opts.thorough { "thorough" } else { "quick" },
+        depth_text(&depth, memory && !no_helper(), opts.profile.per_watt()),
         limits.ndivs,
         limits.cores
     ));
@@ -1267,14 +1284,13 @@ fn run_optimizer(g: &Gpus, opts: &Options, memory: bool) -> Result<Option<(tune:
             format!("best, % of stock · {}", opts.profile.key())
         };
     });
-    let (trial_s, soak_s) = if opts.thorough { (THOROUGH_TRIAL_S, THOROUGH_SOAK_S) } else { (TRIAL_S, SOAK_S) };
     let mut rig = WinRig {
         g,
         temps,
         stock,
-        trial_s,
-        soak_s,
-        warmup_s: if opts.thorough { THOROUGH_WARMUP_S } else { WARMUP_S },
+        trial_s: depth.trial_s,
+        soak_s: depth.soak_s,
+        warmup_s: depth.warmup_s,
         was_hot: false,
         profile: opts.profile,
         ndiv: stock,
@@ -1443,6 +1459,151 @@ fn reset_board_knobs() {
     }
 }
 
+/// The name of the startup task that reapplies the saved settings.
+const AUTOSTART_TASK: &str = "RunV100 apply saved settings";
+
+/// The copy of RunV100 the startup task runs. It lives in the data folder
+/// because the task runs as SYSTEM before anyone logs in, when a drive
+/// such as X: may not be there yet; its RunV100.cfg sits next to it.
+fn autostart_exe() -> PathBuf {
+    data_dir().join("RunV100-apply.exe")
+}
+
+/// Turns the startup task on (copying this exe and `cfg_text` to the data
+/// folder) or off. Needs administrator rights.
+fn set_autostart(on: Option<&str>) -> Result<String, String> {
+    if let Some(cfg_text) = on {
+        let exe = autostart_exe();
+        std::fs::copy(exe_path(), &exe).map_err(|e| format!("cannot copy RunV100 to {}: {e}", exe.display()))?;
+        let cfg = exe.with_file_name("RunV100.cfg");
+        std::fs::write(&cfg, cfg_text).map_err(|e| format!("cannot write {}: {e}", cfg.display()))?;
+        let exe_text = exe.display().to_string();
+        let run = if exe_text.contains(' ') { format!("\"{exe_text}\" --apply-saved") } else { format!("{exe_text} --apply-saved") };
+        match run_timed(
+            "schtasks.exe",
+            &["/Create", "/TN", AUTOSTART_TASK, "/SC", "ONSTART", "/DELAY", "0001:00", "/RU", "SYSTEM", "/RL", "HIGHEST", "/F", "/TR", &run],
+            Duration::from_secs(30),
+        ) {
+            Some((0, _)) => Ok(format!("At every startup, task \"{AUTOSTART_TASK}\" applies {}", cfg.display())),
+            Some((code, out)) => Err(format!("schtasks failed ({code}): {}", out.trim())),
+            None => Err("schtasks did not run".into()),
+        }
+    } else {
+        let exists = matches!(run_timed("schtasks.exe", &["/Query", "/TN", AUTOSTART_TASK], Duration::from_secs(30)), Some((0, _)));
+        if !exists {
+            return Ok("no startup task to remove".into());
+        }
+        match run_timed("schtasks.exe", &["/Delete", "/TN", AUTOSTART_TASK, "/F"], Duration::from_secs(30)) {
+            Some((0, _)) => Ok(format!("startup task \"{AUTOSTART_TASK}\" removed")),
+            Some((code, out)) => Err(format!("schtasks failed ({code}): {}", out.trim())),
+            None => Err("schtasks did not run".into()),
+        }
+    }
+}
+
+/// `RunV100 --autostart on|off`: turns the startup task on (with the
+/// settings in RunV100.cfg next to this exe) or off. Exit 0 on success.
+fn autostart_cli(args: &[String]) -> i32 {
+    let result = match args.first().map(|a| a.to_ascii_lowercase()) {
+        Some(a) if a == "on" => match Config::load() {
+            Ok(cfg) => set_autostart(Some(&cfg.text(" (applied at every startup by RunV100 --apply-saved)"))),
+            Err(e) => Err(e),
+        },
+        Some(a) if a == "off" => set_autostart(None),
+        _ => Err("usage: RunV100 --autostart on|off".into()),
+    };
+    let text = match &result {
+        Ok(t) => format!("ok={t}\r\n"),
+        Err(e) => format!("error={e}\r\n"),
+    };
+    let _ = std::fs::write(data_dir().join("autostart.txt"), &text);
+    if result.is_ok() {
+        0
+    } else {
+        2
+    }
+}
+
+/// `RunV100 --apply-saved`: applies the power limit and core clock from the
+/// RunV100.cfg next to this exe to every V100, through NVML, without any
+/// test. Run by the startup task. The memory clock is not applied here (that
+/// needs the helper driver). Skipped when the watchdog tripped. Waits up to
+/// two minutes for the NVIDIA driver to come up. Logs to apply-saved.txt in
+/// the data folder. Exit 0 when everything applied.
+fn apply_saved_cli() -> i32 {
+    let ok = (|| -> Result<(), String> {
+        let cfg = Config::load()?;
+        say(&format!("Saved settings from {}: core_mhz={} power_w={} (0 = leave alone)", Config::path().display(), cfg.core_mhz, cfg.power_w));
+        if let Some(why) = tripped() {
+            return Err(format!("not applied: the watchdog tripped ({why}); run RunV100 to check the cards"));
+        }
+        if cfg.core_mhz == 0 && cfg.power_w == 0 {
+            say("Nothing to apply: both are at stock.");
+            return Ok(());
+        }
+        let until = Instant::now() + Duration::from_secs(120);
+        let (nvml, ids) = loop {
+            let ids = find_v100s();
+            match crate::gpu::Nvml::load() {
+                Ok(n) if !ids.is_empty() => break (n, ids),
+                r => {
+                    if Instant::now() >= until {
+                        return Err(match r {
+                            Err(e) => format!("NVML not ready after 2 minutes: {e}"),
+                            Ok(_) => "no V100 found after 2 minutes".into(),
+                        });
+                    }
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+            }
+        };
+        let mut failed = 0;
+        for id in &ids {
+            let h = match nvml.handle(id) {
+                Ok(h) => h,
+                Err(e) => {
+                    say(&format!("{id}: {e}"));
+                    failed += 1;
+                    continue;
+                }
+            };
+            if cfg.power_w > 0 {
+                match nvml.set_power(h, cfg.power_w) {
+                    Ok(()) => say(&format!("{id}: power limit {} W", cfg.power_w)),
+                    Err(e) => {
+                        say(&format!("{id}: power limit not set: {e}"));
+                        failed += 1;
+                    }
+                }
+            }
+            if cfg.core_mhz > 0 {
+                match nvml.set_core(h, cfg.core_mhz) {
+                    Ok(()) => say(&format!("{id}: core clock {} MHz", cfg.core_mhz)),
+                    Err(e) => {
+                        say(&format!("{id}: core clock not set: {e}"));
+                        failed += 1;
+                    }
+                }
+            }
+        }
+        if failed > 0 {
+            Err(format!("{failed} setting(s) not applied"))
+        } else {
+            Ok(())
+        }
+    })();
+    if let Err(e) = &ok {
+        say(&e.to_string());
+    }
+    let debug = ui().debug.clone();
+    let _ = std::fs::write(data_dir().join("apply-saved.txt"), format!("result={}\r\n\r\n{debug}", if ok.is_ok() { "ok" } else { "failed" }));
+    if ok.is_ok() {
+        0
+    } else {
+        2
+    }
+}
+
 /// Sets the saved power limit on every V100 (daily runs).
 fn apply_power(watts: u32, ids: &[String]) {
     let nvml = match crate::gpu::Nvml::load() {
@@ -1469,7 +1630,7 @@ const ID_OPT: i32 = 32;
 const ID_TEMP: i32 = 33;
 const ID_START: i32 = 34;
 const ID_STOP: i32 = 35;
-const ID_THOROUGH: i32 = 36;
+const ID_DEPTH: i32 = 36;
 const ID_HBM: i32 = 37;
 const ID_PROFILE: i32 = 38;
 const TIMER_ANIM: usize = 1;
@@ -1500,7 +1661,7 @@ fn create_lab_controls(make: MakeChild, g: &Gdi) {
     let button = BS_OWNERDRAW | WS_TABSTOP;
     make("BUTTON", "Benchmark before and after", button, RX, OPT_Y, RR - RX, 30, ID_BENCH, g.body);
     make("BUTTON", "Optimize for AI (finds the fastest safe settings)", button, RX, OPT_Y + 32, RR - RX, 30, ID_OPT, g.body);
-    make("BUTTON", "Thorough: 2-minute steps and a 20-minute soak", button, RX, OPT_Y + 64, RR - RX, 30, ID_THOROUGH, g.body);
+    make("BUTTON", "", button, RX, OPT_Y + 64, RR - RX, 30, ID_DEPTH, g.body);
     for (id, x, value) in [(ID_TEMP, GPU_EDIT_X, DEFAULT_MAX_TEMP), (ID_HBM, HBM_EDIT_X, DEFAULT_MAX_MEM_TEMP)] {
         let edit = make("EDIT", &value.to_string(), WS_TABSTOP | ES_NUMBER_ | ES_CENTER_, x + 4, TEMP_ROW_Y + 5, 44, 22, id, g.bold);
         unsafe { SendMessageW(edit, EM_SETLIMITTEXT, 2, 0) };
@@ -1528,7 +1689,7 @@ fn apply_lab_update(hwnd: HWND) {
     };
     let options = mode == LabMode::Options;
     unsafe {
-        for id in [ID_BENCH, ID_OPT, ID_THOROUGH, ID_PROFILE, ID_TEMP, ID_HBM, ID_START] {
+        for id in [ID_BENCH, ID_OPT, ID_DEPTH, ID_PROFILE, ID_TEMP, ID_HBM, ID_START] {
             ShowWindow(child(id), if options { SW_SHOW } else { SW_HIDE });
         }
         let running = matches!(mode, LabMode::Bench | LabMode::Optimize);
@@ -1542,7 +1703,7 @@ fn apply_lab_update(hwnd: HWND) {
             let t = wide(&mem_temp.to_string());
             SetWindowTextW(child(ID_HBM), t.as_ptr());
         }
-        for id in [ID_BENCH, ID_OPT, ID_THOROUGH, ID_PROFILE, ID_START, ID_STOP] {
+        for id in [ID_BENCH, ID_OPT, ID_DEPTH, ID_PROFILE, ID_START, ID_STOP] {
             InvalidateRect(child(id), std::ptr::null(), 0);
         }
         let r = lab_rect();
@@ -1559,15 +1720,29 @@ fn read_temp_edit(id: i32, default: u32) -> u32 {
 /// WM_COMMAND for the lab's controls. True if handled.
 fn lab_command(hwnd: HWND, id: i32, code: u32) -> bool {
     match id {
-        ID_BENCH | ID_OPT | ID_THOROUGH => {
+        ID_BENCH | ID_OPT => {
             lab(|l| {
                 match id {
                     ID_BENCH => l.bench = !l.bench,
-                    ID_OPT => l.optimize = !l.optimize,
-                    _ => l.thorough = !l.thorough,
+                    _ => l.optimize = !l.optimize,
                 }
                 l.countdown = -1;
             });
+            true
+        }
+        ID_DEPTH => {
+            // the left third of the control lowers the depth, the rest raises it
+            let lower = unsafe {
+                let mut p = POINT { x: 0, y: 0 };
+                let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                let h = child(ID_DEPTH);
+                GetCursorPos(&mut p) != 0 && ScreenToClient(h, &mut p) != 0 && GetClientRect(h, &mut r) != 0 && p.x < r.right / 3
+            };
+            lab(|l| {
+                l.depth = if lower { l.depth.saturating_sub(1).max(1) } else { (l.depth + 1).min(10) };
+                l.countdown = -1;
+            });
+            unsafe { InvalidateRect(child(ID_DEPTH), std::ptr::null(), 0) };
             true
         }
         ID_PROFILE => {
@@ -1633,10 +1808,10 @@ fn start_lab(hwnd: HWND) {
     let line = {
         let u = ui();
         format!(
-            "options: benchmark {}, optimize {}, thorough {}, profile {}, max GPU {} °C, max HBM {} °C",
+            "options: benchmark {}, optimize {}, depth {}, profile {}, max GPU {} °C, max HBM {} °C",
             u.lab.bench,
             u.lab.optimize,
-            u.lab.thorough,
+            u.lab.depth,
             u.lab.profile.key(),
             u.lab.max_temp,
             u.lab.max_mem_temp
@@ -1699,13 +1874,32 @@ fn draw_lab_button(item: &DRAWITEMSTRUCT, g: &Gdi) -> bool {
     let (hdc, r) = (item.hDC, item.rcItem);
     let down = item.itemState & ODS_SELECTED != 0;
     match id {
-        ID_BENCH | ID_OPT | ID_THOROUGH => {
+        ID_DEPTH => {
+            let (depth, profile, active) = {
+                let u = ui();
+                (tune::Depth::of(u.lab.depth), u.lab.profile, u.lab.optimize)
+            };
+            fill(hdc, r, rgb(PANEL));
+            let face = if down { (34, 38, 46) } else { LOG_BG };
+            rounded(hdc, r, s(8), rgb(face), rgb((70, 76, 88)));
+            let pad = RECT { left: r.left + s(12), right: r.right - s(12), ..r };
+            text(hdc, "‹ slower is finer", pad, g.small, rgb(GOLD), DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+            let kind = match depth.level {
+                1..=3 => "fast",
+                4..=7 => "finer",
+                _ => "most in depth",
+            };
+            let label = format!("Depth {} of 10 · {kind} · about {} min", depth.level, depth.minutes(if no_helper() { 0 } else { 6 }, profile.per_watt()));
+            text(hdc, &label, pad, g.bold, rgb(if active { TEXT } else { MUTED }), DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS);
+            text(hdc, "›", pad, g.bold, rgb(GOLD), DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+            true
+        }
+        ID_BENCH | ID_OPT => {
             let on = {
                 let u = ui();
                 match id {
                     ID_BENCH => u.lab.bench,
-                    ID_OPT => u.lab.optimize,
-                    _ => u.lab.thorough,
+                    _ => u.lab.optimize,
                 }
             };
             fill(hdc, r, rgb(PANEL));
@@ -1926,8 +2120,8 @@ fn paint_lab(hdc: HDC, g: &Gdi, u: &Ui) {
             let mut y = OPT_Y - 4;
             if l.mode == LabMode::Optimize || l.phase.is_some() {
                 // phase pills
-                let phases = [tune::Phase::Baseline, tune::Phase::Memory, tune::Phase::Core, tune::Phase::Power, tune::Phase::Soak];
-                let pw = (RR - RX - 4 * 6) / 5;
+                let phases = [tune::Phase::Baseline, tune::Phase::Memory, tune::Phase::Core, tune::Phase::Power, tune::Phase::Confirm, tune::Phase::Soak];
+                let pw = (RR - RX - 5 * 6) / 6;
                 let current = phases.iter().position(|p| Some(*p) == l.phase);
                 for (k, p) in phases.iter().enumerate() {
                     let x = RX + k as i32 * (pw + 6);

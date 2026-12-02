@@ -20,10 +20,11 @@ on any of this.
 3. **Memory.** The HBM clock goes up the ladder (65 → 69 → 72 → 75 → 78 → 80 → 82). At the first failure, the gap above the last good step is walked one NDIV (13.5 MHz) at a time to find the exact edge.
    - If the failure was an error (ECC, a wrong word, a PLL that would not hold), the result keeps one NDIV below the highest clock that passed.
    - The starting point is each card's own stock: FHHL 60, most V100s 65, V100S 82. A V100S therefore skips this phase.
-4. **Core.** The application clock goes up NVIDIA's supported list (up to 6 clocks from the default to the max, so at most 5 steps up). Heat or errors end the walk.
+4. **Core.** The application clock goes up NVIDIA's supported list (6 clocks from the default to the max at the default depth, up to 16 at depth 10). Heat or errors end the walk.
 5. **Power.** If heat stopped the core walk, lower power limits are tried at the next clock, which often nets more speed. If not, and the card allows more than its default, higher limits are tried and kept only if they help.
-6. **Pick.** The fastest setting wins. But among settings within 1 point (about 1%) of it, the one with the least power wins, then the lowest memory clock, then the lowest core clock: the same speed for less heat and less stress.
-7. **Soak.** The pick runs 2 minutes (20 in Thorough mode). If it fails, the core and then the memory step down, for up to 4 soaks. A card that had to be cooled at stock keeps its cooled setting only if that passes a soak too; otherwise the run ends at stock. A failed soak never raises power.
+6. **Confirm (depth 5 and up).** The top 1 to 4 distinct settings run once more. The pick then uses each setting's average score, and a setting that fails its rerun is dropped.
+7. **Pick.** The fastest setting wins. But among settings within 1 point (about 1%) of it, the one with the least power wins, then the lowest memory clock, then the lowest core clock: the same speed for less heat and less stress.
+8. **Soak.** The pick runs for the depth's soak time (2 minutes at the default depth). If it fails, the core and then the memory step down, for up to 4 soaks. A card that had to be cooled at stock keeps its cooled setting only if that passes a soak too; otherwise the run ends at stock. A failed soak never raises power.
 
 ### Score: what "fastest for AI" means
 
@@ -51,15 +52,38 @@ which is tokens per joule relative to stock. It uses the LLM speed blend and the
 
 The search changes in two places. The core walk stops at the first higher clock that costs more watts than it returns. The power phase walks the limit down 25 W at a time, as far as the card's minimum (100 W on a V100 PCIe) and at most 8 steps, while the steps do at least as much work per watt. The memory walk is unchanged: more HBM bandwidth for a few watts usually pays. The pick and the soak work as for the other profiles.
 
+At depth 4 and up, the power walk is then refined: limits 10 W apart (depth 4-6) or 5 W apart (depth 7-10) are tried on both sides of the best 25 W step, between the card's minimum and the power it drew.
+
 This profile also runs cooler, which matters on a passively cooled card whose HBM2 is near its limit at stock.
 
 It can run without the helper driver, so without test signing and without a reboot:
 
 ```
-RunV100.exe --efficiency [results-file] [thorough]
+RunV100.exe --efficiency [results-file] [depth 1-10]
 ```
 
 This runs the efficiency search with the HBM2 left at stock, tuning only the power limit and core clock through NVML. Afterwards power and clocks go back to stock and nothing is saved. The results file (default `C:\ProgramData\V100Unlock\efficiency.txt`) holds the setting it would keep, its work per watt and the full log.
+
+### Depth: 1 (fast) to 10 (slow, most in depth)
+
+Longer trials average out more noise in the power and bandwidth readings; more core clocks, finer power steps and reruns of the top settings find a better optimum. The depth is saved in `RunV100.cfg` (`depth=`).
+
+| Depth | Trial | Soak | Heat soak (max) | Core clocks | Fine power step (efficiency) | Reruns |
+|---|---|---|---|---|---|---|
+| 1 | 15 s | 1 min | 3 min | 3 | none | 0 |
+| 2 | 20 s | 90 s | 4 min | 4 | none | 0 |
+| 3 (default) | 25 s | 2 min | 5 min | 6 | none | 0 |
+| 4 | 30 s | 4 min | 5 min | 6 | 10 W | 0 |
+| 5 | 40 s | 5 min | 6 min | 6 | 10 W | 1 |
+| 6 | 50 s | 10 min | 7 min | 7 | 10 W | 2 |
+| 7 | 60 s | 15 min | 8 min | 8 | 5 W | 2 |
+| 8 | 90 s | 20 min | 10 min | 10 | 5 W | 3 |
+| 9 | 2 min | 25 min | 12 min | 12 | 5 W | 3 |
+| 10 | 3 min | 30 min | 15 min | 16 | 5 W | 4 |
+
+Depth 3 is the old quick search and depth 9 is close to the old Thorough mode. The window shows a rough run time for the chosen depth.
+
+To reapply a kept result at every startup without testing again, see "Reapplying the settings at every startup" in [README.md](README.md).
 
 ### Each trial's workload and checks
 
@@ -87,8 +111,8 @@ ways:
 
 1. **Heat soak first.** The stock baseline keeps running until the
    temperatures level off: over the last 30 s, the GPU rose less than 1 °C
-   and the HBM less than 1.5 °C. It stops there or after 5 minutes (10 in
-   Thorough mode). Later trials start warm, like long use does, and there
+   and the HBM less than 1.5 °C. It stops there or after the depth's maximum (5 minutes at the
+   default depth). Later trials start warm, like long use does, and there
    is no cool-down between trials unless one ran too hot. A trial right
    after a cool-down starts cooler than long use would leave it; its short
    run can pass a setting that would not hold, which is what the soak is
@@ -100,7 +124,7 @@ ways:
    limit only when the curve is visibly bending: a ratio of 0.85 or less.
    The predicted rise is capped at 25 °C. A rise that is still a straight line
    is not extrapolated, because that would be a guess.
-3. **The soak proves it.** The pick runs 2 minutes (20 in Thorough mode) with
+3. **The soak proves it.** The pick runs for the depth's soak time with
    the limits enforced on the live readings.
 
 HBM2 has its own limit: default 85 °C, kept 3 °C under the card's own HBM
@@ -136,7 +160,7 @@ Nothing we found searches HBM clock, core clock and power limit together on a V1
 ### Where others are still better
 
 - **Zeus/Perseus profile the user's real job** and can optimize energy, not just speed. RunV100 tunes against a proxy load. The profiles bring the proxy close to real use, but they are not the user's own model. Idea for later: time a llama.cpp or PyTorch step per candidate.
-- **DCGM diagnostics are broader and longer** (XID events, performance consistency, 10-minute memtests). RunV100's checks cover the same failure classes that matter for a memory overclock (wrong data, ECC, PLL back-off, throttling), and Thorough mode soaks for 20 minutes. DCGM is Linux-only, so it doesn't apply where RunV100 runs.
+- **DCGM diagnostics are broader and longer** (XID events, performance consistency, 10-minute memtests). RunV100's checks cover the same failure classes that matter for a memory overclock (wrong data, ECC, PLL back-off, throttling), and depths 8 to 10 soak for 20 to 30 minutes. DCGM is Linux-only, so it doesn't apply where RunV100 runs.
 - **Separate prefill and decode clocks** (research such as GreenLLM) beat any single setting for LLM serving. One Windows setting can't switch per phase. The LLM profile is the best single compromise.
 - **Energy objectives.** The efficiency profile maximizes work per watt on the proxy load, with a 90% speed floor. Zeus optimizes the energy of the user's own job and lets the user set the trade-off; RunV100's trade-off is fixed.
 
@@ -160,3 +184,4 @@ Nothing we found searches HBM clock, core clock and power limit together on a V1
   - The HBM overclock itself was not tried on this card.
 - **Not yet run on hardware:** the optimizer's raised clocks, because Windows test signing is off on the test PC, so the helper driver cannot load. SXM2, FHHL and V100S detection follows the PCI ID table but has not been tried on those cards.
 - **The efficiency profile** is checked offline only (unit tests with a simulated card whose power follows its clocks). It has not run on hardware.
+- **The depth scale (power refinement, reruns, averaged pick) and the startup task (`--apply-saved`, `--autostart`)** are checked offline only (unit tests, Windows cross-build). They have not run on hardware; the scheduled task has not been created on a real PC yet.

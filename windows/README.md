@@ -96,8 +96,10 @@ tested on those cards.
 
 ### Performance lab: benchmark and optimizer (optional)
 
-The middle column offers three switches, all **off by default**: benchmark,
-optimizer, and Thorough. Below them are what to tune for and two temperature
+The middle column offers two switches, both **off by default** (benchmark and
+optimizer), and the search **depth**, 1 (fast) to 10 (slow, most in depth):
+click the left part of the depth bar to lower it, the rest to raise it; it
+shows the rough run time. Below them are what to tune for and two temperature
 limits (GPU 83 °C, HBM2 85 °C). Press **Start**, or leave it: after a 10 s
 countdown the setup carries on alone. While they run, animated tubes fill
 with the live numbers (memory bandwidth, tensor TFLOPS, FP32 TFLOPS, core
@@ -156,14 +158,16 @@ driver.
      faster overall on air), or higher if the card allows more than default;
   4. the pick: the fastest setting, or a cheaper one (less power, then lower
      clocks) if it is within 1% of it;
-  5. a soak of the pick (2 minutes, 20 in Thorough mode), stepping down until
-     a soak passes.
+  5. at depth 5 and up, the best few settings run once more and the pick uses
+     each one's average, so one lucky run does not decide it;
+  6. a soak of the pick (1 minute at depth 1, 2 at the default 3, 30 at
+     depth 10), stepping down until a soak passes.
 
   A card that runs over the limit even at stock does not stop the search:
   the power limit steps down until it fits, and the search starts from
   there.
 
-  Each trial (25 s, 2 minutes in Thorough mode) runs an AI-shaped load in
+  Each trial (15 s at depth 1, 25 s at the default 3, 3 minutes at depth 10) runs an AI-shaped load in
   rounds. It writes a fresh pattern over 80% of the card's memory, reads it
   all back while checking every word on the GPU (that read is the bandwidth
   number), then runs tensor-core math and checks a sample of its exact results. A trial
@@ -178,8 +182,9 @@ driver.
     is clearly heading.
 
   If you keep it, the winner is saved to `RunV100.cfg` (old file kept as `RunV100.cfg.bak`)
-  and applied right away; later runs apply it without searching again. A
-  quick search takes about 15 minutes, a Thorough one over an hour. Run it
+  and applied right away; later runs apply it without searching again. At
+  the default depth a search takes about 15 to 25 minutes; depth 10 takes
+  several hours. Run it
   again after changing fans or cooling. The design, and how it compares with
   other tuning tools, is in [OPTIMIZER.md](OPTIMIZER.md).
 
@@ -191,15 +196,35 @@ and writes the memory-test result, bandwidth and the temperature trace. It
 checks for levelling off only after 60 s, so give it more than the default
 60 s (300 is a good test). Neither changes any setting.
 
-`RunV100.exe --efficiency result.txt [thorough]` runs the efficiency search
+`RunV100.exe --efficiency result.txt [depth]` (depth 1-10, default 3; the old
+word `thorough` means 9) runs the efficiency search
 without the helper driver, so it works with test signing off and needs no
 reboot: the memory stays at stock and only the power limit and core clock
 are tuned. Afterwards power and clocks go back to stock (default) and
 nothing is saved; the file says what it would keep (`result=stock` when
-nothing beat stock). A quick run takes about 10 to 20 minutes, a thorough
-one over 40. It cannot be stopped cleanly: if it is killed, the lowered
+nothing beat stock). At depth 3 it takes about 15 minutes, at depth 10
+two to three hours. It cannot be stopped cleanly: if it is killed, the lowered
 power limit and any raised core clock stay until the next reboot (or
 `nvidia-smi -pl 250` and `nvidia-smi -rac` as Administrator).
+
+### Reapplying the settings at every startup (no new test)
+
+After you keep a result, RunV100 asks whether to apply it automatically at
+every startup. **Yes** saves it to `RunV100.cfg` (also with test signing off)
+and creates the scheduled task "RunV100 apply saved settings". About a
+minute after Windows starts, that task runs a copy of RunV100
+(`C:\ProgramData\V100Unlock\RunV100-apply.exe`, with the settings in the
+`RunV100.cfg` beside it) with `--apply-saved`. It sets the saved power limit
+and core clock on every V100 through NVML, without any test, and writes what
+it did to `C:\ProgramData\V100Unlock\apply-saved.txt`. It does nothing if
+the watchdog tripped. The memory clock is not applied by this task (that
+needs the helper driver; RunV100 itself applies it when you run it).
+**No** removes the task if one exists.
+
+From an Administrator prompt: `RunV100.exe --autostart on` turns the task on
+with the settings in the `RunV100.cfg` next to that exe, and
+`RunV100.exe --autostart off` removes it (result in `autostart.txt` in the
+same data folder). You can also delete the task in Task Scheduler.
 
 RunV100 is a window program that asks for Administrator rights, so these
 commands return to the prompt at once and keep running in the background.
