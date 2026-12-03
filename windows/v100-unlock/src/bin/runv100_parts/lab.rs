@@ -206,10 +206,12 @@ struct Gpus {
 }
 
 impl Gpus {
-    /// The user's limits, with HBM kept 3 °C under the card's own maximum.
+    /// The user's limits, with HBM kept 1 °C under the card's own maximum
+    /// (a reading may touch the maximum for a few seconds, see `monitored`,
+    /// but never go over it).
     fn limits(&self, temps: Temps) -> Temps {
         let hbm = match self.mem_max {
-            Some(max) if max > 10 => temps.hbm.min(max - 3),
+            Some(max) if max > 10 => temps.hbm.min(max - 1),
             _ => temps.hbm,
         };
         Temps { hbm, ..temps }
@@ -317,6 +319,9 @@ impl Watch {
     }
 }
 
+/// How long a temperature may stay just over its limit before a run stops.
+const OVER_HOLD: Duration = Duration::from_secs(5);
+
 /// Runs `work` on every card at once. Meanwhile samples NVML every 250 ms
 /// into the tubes and the chip picture, and halts the work on Stop, over a
 /// temperature limit or after `limit`.
@@ -332,6 +337,7 @@ fn monitored<T: Send>(
     let halt = AtomicBool::new(false);
     let mut watch = Watch::default();
     let start = Instant::now();
+    let mut over_since: Option<Instant> = None;
     let results = std::thread::scope(|scope| {
         let (work, halt_ref) = (&work, &halt);
         let handles: Vec<_> = g
@@ -385,10 +391,19 @@ fn monitored<T: Send>(
                     l.measured[T_HBM] = true;
                 }
             });
-            let over = if temp > temps.core {
+            // a single reading 1 °C over a limit is noise on these sensors:
+            // a run stops when a reading stays over its limit for
+            // OVER_HOLD, or at once when it goes more than 1 °C over
+            let over_now = temp > temps.core || hbm.is_some_and(|h| h > temps.hbm);
+            let far_over = temp > temps.core + 1 || hbm.is_some_and(|h| h > temps.hbm + 1);
+            over_since = if over_now { over_since.or(Some(Instant::now())) } else { None };
+            let held = over_since.is_some_and(|t| t.elapsed() >= OVER_HOLD);
+            let over = if !(far_over || held) {
+                None
+            } else if temp > temps.core {
                 Some(format!("GPU {temp} °C is over the {} °C limit", temps.core))
             } else {
-                hbm.filter(|&h| h > temps.hbm).map(|h| format!("HBM {h} °C is over the {} °C limit", temps.hbm))
+                hbm.map(|h| format!("HBM {h} °C is over the {} °C limit", temps.hbm))
             };
             if let Some(why) = over {
                 if !watch.too_hot {
@@ -992,13 +1007,19 @@ impl WinRig<'_> {
         Ok(())
     }
 
-    /// Lets a hot card cool a little so one trial does not inherit the last one's heat.
-    /// Lets a card that just ran too hot come back under its limits, so
-    /// the next trial is not failed by the last one's heat.
+    /// Lets a card that just ran too hot come back well under its limits,
+    /// so the next trial is not failed by the last one's heat. HBM2 drops
+    /// several degrees within a second of the load stopping while the heat
+    /// sink stays hot, so it waits at least COOL_MIN and to 6 °C under the
+    /// limits, and a missing HBM reading on a card that reports HBM counts as
+    /// still hot.
     fn cool_down(&self) {
-        let target = self.temps.core.saturating_sub(4);
-        let hbm_target = self.temps.hbm.saturating_sub(4);
-        let until = Instant::now() + Duration::from_secs(90);
+        const COOL_MIN: Duration = Duration::from_secs(30);
+        let target = self.temps.core.saturating_sub(6);
+        let hbm_target = self.temps.hbm.saturating_sub(6);
+        let begin = Instant::now();
+        let until = begin + Duration::from_secs(240);
+        let reports_hbm = self.g.mem_max.is_some();
         loop {
             let samples: Vec<_> = self.g.cards.iter().filter_map(|c| self.g.nvml.sample(c.nvml)).collect();
             let temp = samples.iter().map(|s| s.temp_c).max().unwrap_or(0);
@@ -1012,8 +1033,18 @@ impl WinRig<'_> {
                     l.values[i] = 0.0;
                 }
             });
-            let cool = temp <= target && hbm.is_none_or(|h| h <= hbm_target);
+            let hbm_cool = match hbm {
+                Some(h) => h <= hbm_target,
+                None => !reports_hbm,
+            };
+            let cool = temp <= target && hbm_cool && begin.elapsed() >= COOL_MIN;
             if cool || Instant::now() > until || stop_requested() {
+                say(&format!(
+                    "  cooled {:.0} s: GPU {temp} °C, HBM {}{}",
+                    begin.elapsed().as_secs_f64(),
+                    hbm_text(hbm),
+                    if cool { "" } else { " (still warm at the time limit)" }
+                ));
                 return;
             }
             let hbm_note = hbm.map_or(String::new(), |h| format!(", HBM {h} °C"));
