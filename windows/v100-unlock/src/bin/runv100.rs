@@ -77,7 +77,11 @@ mod win {
         CreateEventW, CreateMutexW, OpenEventW, OpenMutexW, SetEvent, WaitForSingleObject,
     };
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
-    use windows_sys::Win32::UI::Controls::{SetWindowTheme, DRAWITEMSTRUCT};
+    use windows_sys::Win32::UI::Controls::{
+        SetWindowTheme, TaskDialogIndirect, DRAWITEMSTRUCT, TASKDIALOGCONFIG, TASKDIALOG_BUTTON,
+        TDCBF_CANCEL_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION, TDF_POSITION_RELATIVE_TO_WINDOW,
+        TDF_USE_COMMAND_LINKS, TD_WARNING_ICON,
+    };
     use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
     use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
@@ -203,6 +207,9 @@ mod win {
     /// leaves the memory clock at stock and tunes only what NVML can set
     /// (core application clock and power limit).
     static NO_HELPER: AtomicBool = AtomicBool::new(false);
+    /// The user chose "Performance Lab only" at the start: no test signing
+    /// check, no helper driver, memory at stock (NO_HELPER is set as well).
+    static LAB_ONLY: AtomicBool = AtomicBool::new(false);
     /// A yes/no question is open: the lab's start countdown pauses.
     static ASKING: AtomicBool = AtomicBool::new(false);
     /// Why the memory overclock was left off this run, for the last banner.
@@ -430,40 +437,104 @@ mod win {
         found
     }
 
+    /// What to do about other GPU tools that are running.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Conflicts {
+        /// None running (any more).
+        Clear,
+        /// Run everything with them running.
+        Anyway,
+        /// Run only the Performance Lab: no helper driver, memory at stock.
+        LabOnly,
+        Cancel,
+    }
+
+    const BTN_LAB: i32 = 1001;
+    const BTN_RETRY: i32 = 1002;
+    const BTN_ANYWAY: i32 = 1003;
+
     /// Warns about other GPU tuning programs until they are closed, or the
-    /// user chooses to continue anyway. False: the user cancelled.
-    fn check_conflicts() -> bool {
+    /// user chooses to run the lab only, or everything anyway.
+    fn check_conflicts() -> Conflicts {
         loop {
             let found = conflicting_programs();
             if found.is_empty() {
-                return true;
+                return Conflicts::Clear;
             }
             say(&format!("Other GPU tuning or stress programs are running: {}", found.join(", ")));
-            let msg = format!(
+            let content = format!(
                 "These programs are running:\n\n  - {}\n\nThey can change GPU clocks, fans or power limits on their own, \
-                 fight RunV100's settings, or skew the benchmark.\n\nPlease close them (also from the system tray, next to the clock), \
-                 then press Try Again.\n\nContinue: run anyway (not recommended)\nCancel: stop, nothing is changed",
+                 fight RunV100's settings, or skew the benchmark. Closing them first (also from the system tray, next to \
+                 the clock) gives the cleanest results.",
                 found.join("\n  - ")
             );
-            let (text, title) = (wide(&msg), wide("RunV100: close other GPU tools"));
-            let answer = unsafe { MessageBoxW(hwnd(), text.as_ptr(), title.as_ptr(), MB_CANCELTRYCONTINUE | MB_ICONWARNING) };
+            ASKING.store(true, Ordering::Relaxed); // the lab countdown waits for the answer
+            let answer = conflict_dialog(&content);
+            ASKING.store(false, Ordering::Relaxed);
             match answer {
-                IDTRYAGAIN => dbg("conflicts: try again"),
-                IDCONTINUE => {
+                BTN_LAB => {
+                    say("Performance Lab only, as chosen: the helper driver is not installed and the memory clock stays at stock.");
+                    return Conflicts::LabOnly;
+                }
+                BTN_RETRY => dbg("conflicts: try again"),
+                BTN_ANYWAY => {
                     say("Continuing with them running, as chosen.");
-                    return true;
+                    return Conflicts::Anyway;
                 }
                 _ => {
                     dbg("conflicts: cancel");
-                    return false;
+                    return Conflicts::Cancel;
                 }
             }
         }
     }
 
+    /// The "close other GPU tools" question, with a button per choice.
+    /// Falls back to a plain message box if the task dialog is unavailable.
+    fn conflict_dialog(content: &str) -> i32 {
+        let title = wide("RunV100: other GPU tools are running");
+        let main = wide("Other GPU tools are running");
+        let body = wide(content);
+        let labels = [
+            (BTN_LAB, wide("Run the Performance Lab only\nBenchmark and tune core clock and power. No helper driver, memory stays at stock.")),
+            (BTN_RETRY, wide("Try again\nAfter closing them.")),
+            (BTN_ANYWAY, wide("Run everything anyway\nNot recommended: they may fight RunV100's settings.")),
+        ];
+        let buttons: Vec<TASKDIALOG_BUTTON> =
+            labels.iter().map(|(id, text)| TASKDIALOG_BUTTON { nButtonID: *id, pszButtonText: text.as_ptr() }).collect();
+        let mut cfg: TASKDIALOGCONFIG = unsafe { std::mem::zeroed() };
+        cfg.cbSize = std::mem::size_of::<TASKDIALOGCONFIG>() as u32;
+        cfg.hwndParent = hwnd();
+        cfg.dwFlags = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
+        cfg.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+        cfg.pszWindowTitle = title.as_ptr();
+        cfg.Anonymous1.pszMainIcon = TD_WARNING_ICON;
+        cfg.pszMainInstruction = main.as_ptr();
+        cfg.pszContent = body.as_ptr();
+        cfg.cButtons = buttons.len() as u32;
+        cfg.pButtons = buttons.as_ptr();
+        cfg.nDefaultButton = BTN_LAB;
+        let mut pressed = 0i32;
+        let hr = unsafe { TaskDialogIndirect(&cfg, &mut pressed, std::ptr::null_mut(), std::ptr::null_mut()) };
+        if hr >= 0 {
+            return pressed;
+        }
+        dbg(&format!("TaskDialogIndirect failed: {hr:#x}; using a message box"));
+        let msg = format!(
+            "{content}\n\nYes: run the Performance Lab only (memory at stock)\nNo: try again after closing them\nCancel: stop, nothing is changed"
+        );
+        let (text, title) = (wide(&msg), wide("RunV100: other GPU tools are running"));
+        match unsafe { MessageBoxW(hwnd(), text.as_ptr(), title.as_ptr(), MB_YESNOCANCEL | MB_ICONWARNING) } {
+            IDYES => BTN_LAB,
+            IDNO => BTN_RETRY,
+            _ => 0,
+        }
+    }
+
     fn setup(cfg: &Config) -> Result<String, Failure> {
         // -- other GPU tools
-        if !check_conflicts() {
+        let conflicts = check_conflicts();
+        if conflicts == Conflicts::Cancel {
             for i in S_SIGN..STEP_COUNT {
                 step(i, St::Skip, "");
             }
@@ -472,53 +543,74 @@ mod win {
             return Err((usize::MAX, String::new(), false));
         }
 
-        // -- test signing
-        step(S_SIGN, St::Busy, "");
-        let options = reg(&["query", "HKLM\\SYSTEM\\CurrentControlSet\\Control", "/v", "SystemStartOptions"]);
-        dbg(&format!("SystemStartOptions: {:?}", options));
-        let on = matches!(&options, Some((0, out)) if out.to_ascii_uppercase().contains("TESTSIGNING"));
-        if !on {
-            step(S_SIGN, St::Skip, "off: memory stays at stock");
-            say("Windows test signing is off. The helper driver is signed with a local test");
-            say("certificate, so Windows loads it only with test signing on (Secure Boot off).");
-            let msg = if ask("Windows test signing is off.\n\nTurn it on now? You then need to reboot and run RunV100 again.\n\nA \"Test Mode\" watermark appears on the desktop.") {
-                match run_timed("bcdedit", &["/set", "testsigning", "on"], Duration::from_secs(30)) {
-                    Some((0, out)) => {
-                        dbg(&out);
-                        step(S_SIGN, St::Ok, "on after reboot");
-                        "Test signing is turned on. Reboot your PC, then run RunV100 again."
-                    }
-                    Some((code, out)) => {
-                        return Err((S_SIGN, format!("bcdedit failed ({code}): {}", out.trim()), false));
-                    }
-                    None => return Err((S_SIGN, "bcdedit did not finish".into(), false)),
-                }
-            } else {
-                "The memory overclock needs test signing; it was left off."
-            };
-            // The benchmark and the core/power optimizer need only NVIDIA's
-            // own driver: offer them with the memory at stock.
+        // -- Performance Lab only: no test signing, no helper, memory at stock
+        if conflicts == Conflicts::LabOnly {
+            LAB_ONLY.store(true, Ordering::Relaxed);
             NO_HELPER.store(true, Ordering::Relaxed);
-            say(&format!("{msg} Until then the memory clock stays at stock; the benchmark and the"));
-            say("optimizer still run and tune the core clock and power limit (Efficiency suits this best).");
-            REBOOT_NOTE.lock().unwrap_or_else(|e| e.into_inner()).replace(msg.to_string());
+            step(S_SIGN, St::Skip, "lab only");
             lab(|l| {
                 if !l.started {
-                    // still choosing: suggest the profile that suits this run,
-                    // and wait for Start instead of starting with everything off
-                    l.profile = tune::Profile::Efficient;
                     l.countdown = -1;
-                    l.note = "Test signing is off, so the memory clock stays at stock. The benchmark and the \
-                              optimizer can still run: they tune the core clock and power limit. Efficiency is preselected."
+                    l.note = "Performance Lab only: the memory clock stays at stock. The benchmark and the optimizer \
+                              tune the core clock and power limit. Choose at right, then Start."
                         .into();
                 }
             });
             update(|u| {
-                u.subtitle = "Memory stays at stock: test signing is off".into();
+                u.subtitle = "Performance Lab only: memory at stock".into();
                 u.steps[S_CLOCK].0 = "Core clock and power (memory at stock)".into();
             });
-        } else {
-            step(S_SIGN, St::Ok, "on");
+        }
+
+        // -- test signing
+        if !LAB_ONLY.load(Ordering::Relaxed) {
+            step(S_SIGN, St::Busy, "");
+            let options = reg(&["query", "HKLM\\SYSTEM\\CurrentControlSet\\Control", "/v", "SystemStartOptions"]);
+            dbg(&format!("SystemStartOptions: {:?}", options));
+            let on = matches!(&options, Some((0, out)) if out.to_ascii_uppercase().contains("TESTSIGNING"));
+            if !on {
+                step(S_SIGN, St::Skip, "off: memory stays at stock");
+                say("Windows test signing is off. The helper driver is signed with a local test");
+                say("certificate, so Windows loads it only with test signing on (Secure Boot off).");
+                let msg = if ask("Windows test signing is off.\n\nTurn it on now? You then need to reboot and run RunV100 again.\n\nA \"Test Mode\" watermark appears on the desktop.") {
+                    match run_timed("bcdedit", &["/set", "testsigning", "on"], Duration::from_secs(30)) {
+                        Some((0, out)) => {
+                            dbg(&out);
+                            step(S_SIGN, St::Ok, "on after reboot");
+                            "Test signing is turned on. Reboot your PC, then run RunV100 again."
+                        }
+                        Some((code, out)) => {
+                            return Err((S_SIGN, format!("bcdedit failed ({code}): {}", out.trim()), false));
+                        }
+                        None => return Err((S_SIGN, "bcdedit did not finish".into(), false)),
+                    }
+                } else {
+                    "The memory overclock needs test signing; it was left off."
+                };
+                // The benchmark and the core/power optimizer need only NVIDIA's
+                // own driver: offer them with the memory at stock.
+                NO_HELPER.store(true, Ordering::Relaxed);
+                say(&format!("{msg} Until then the memory clock stays at stock; the benchmark and the"));
+                say("optimizer still run and tune the core clock and power limit (Efficiency suits this best).");
+                REBOOT_NOTE.lock().unwrap_or_else(|e| e.into_inner()).replace(msg.to_string());
+                lab(|l| {
+                    if !l.started {
+                        // still choosing: suggest the profile that suits this run,
+                        // and wait for Start instead of starting with everything off
+                        l.profile = tune::Profile::Efficient;
+                        l.countdown = -1;
+                        l.note = "Test signing is off, so the memory clock stays at stock. The benchmark and the \
+                                  optimizer can still run: they tune the core clock and power limit. Efficiency is preselected."
+                            .into();
+                    }
+                });
+                update(|u| {
+                    u.subtitle = "Memory stays at stock: test signing is off".into();
+                    u.steps[S_CLOCK].0 = "Core clock and power (memory at stock)".into();
+                });
+            } else {
+                step(S_SIGN, St::Ok, "on");
+            }
         }
 
         // -- trip flag from an earlier watchdog run
@@ -539,7 +631,7 @@ mod win {
 
         // -- helper driver
         if no_helper() {
-            step(S_DRIVER, St::Skip, "needs test signing");
+            step(S_DRIVER, St::Skip, if LAB_ONLY.load(Ordering::Relaxed) { "lab only" } else { "needs test signing" });
         } else {
             step(S_DRIVER, St::Busy, "installing");
             install_driver().map_err(|e| {
@@ -860,7 +952,8 @@ mod win {
             let startup = finish_autostart();
             let lasts = if startup.contains("every startup (no test)") { "" } else { "\nCore clock and power last until reboot." };
             return Ok(format!(
-                "Memory at stock (test signing is off). ECC clean.{bench_line}\n{note}{startup}{lasts} Safe to close this window."
+                "Memory at stock ({}). ECC clean.{bench_line}\n{note}{startup}{lasts} Safe to close this window.",
+                if LAB_ONLY.load(Ordering::Relaxed) { "Performance Lab only" } else { "test signing is off" }
             ));
         }
         let summary = final_check(Some(ndiv), &baseline).map_err(|e| (S_CHECK, e, true))?;

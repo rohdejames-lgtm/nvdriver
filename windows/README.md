@@ -48,7 +48,9 @@ double-click it **after each reboot**. It asks for Administrator rights
    RivaTuner, EVGA Precision, ASUS GPU Tweak, Gigabyte AORUS Engine, NVIDIA
    Inspector, FurMark, OCCT, Kombustor, 3DMark and others). They can change
    clocks, fans or power limits behind RunV100's back, so it asks you to
-   close them: **Try Again** after closing, **Continue** to run anyway, or
+   close them: **Run the Performance Lab only** (benchmark and tune the core
+   clock and power limit; no helper driver, no test signing check, memory at
+   stock), **Try Again** after closing, **Run everything anyway**, or
    **Cancel** to stop without changing anything.
 2. **First time only:** if Windows test signing is off, it explains why it is
    needed and offers to turn it on. Reboot, then double-click it again.
