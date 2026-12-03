@@ -307,7 +307,7 @@ fn build() {
     let m = st().machine.clone();
     let prefs = Prefs::load(&store::data_dir());
     // tabs
-    make("SysTabControl32", "", (WS_TABSTOP as u32) | WS_CLIPSIBLINGS as u32, 0, (8, 8, 868, 676), TAB, None);
+    make("SysTabControl32", "", (WS_TABSTOP as u32) | WS_CLIPSIBLINGS as u32, 0, (8, 8, 868, 30), TAB, None);
     for (i, name) in ["Tune", "History", "Manual"].iter().enumerate() {
         let mut item: TCITEMW = unsafe { std::mem::zeroed() };
         item.mask = TCIF_TEXT;
