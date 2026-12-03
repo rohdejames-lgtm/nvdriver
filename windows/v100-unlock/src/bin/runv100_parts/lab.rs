@@ -852,6 +852,23 @@ fn efficiency_cli(args: &[String]) -> i32 {
     NO_HELPER.store(true, Ordering::Relaxed); // memory stays at stock: no helper calls
     let models = detect_models();
     say(&format!("Efficiency test on {models} (memory at stock; nothing is saved)"));
+    // the run takes up to hours: the file shows the log so far while it
+    // runs (the lock keeps a late progress write off the final result)
+    let done = std::sync::Arc::new(std::sync::Mutex::new(false));
+    {
+        let (done, path) = (done.clone(), path.clone());
+        std::thread::spawn(move || loop {
+            {
+                let finished = done.lock().unwrap_or_else(|e| e.into_inner());
+                if *finished {
+                    return;
+                }
+                let debug = ui().debug.clone();
+                let _ = std::fs::write(&path, format!("result=running\r\n\r\n{debug}"));
+            }
+            std::thread::sleep(Duration::from_secs(15));
+        });
+    }
     let (text, ok) = match open_gpus() {
         Err(e) => (format!("error={e}\r\n"), false),
         Ok(g) => match run_optimizer(&g, &opts, false) {
@@ -872,8 +889,11 @@ fn efficiency_cli(args: &[String]) -> i32 {
         },
     };
     reset_board_knobs();
+    let mut finished = done.lock().unwrap_or_else(|e| e.into_inner());
+    *finished = true;
     let debug = ui().debug.clone();
     let _ = std::fs::write(&path, format!("{text}\r\n{debug}"));
+    drop(finished);
     if ok {
         0
     } else {
