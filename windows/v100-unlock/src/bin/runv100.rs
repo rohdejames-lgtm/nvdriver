@@ -655,6 +655,10 @@ mod win {
                             cfg.ndiv = stock_ndiv() as u32;
                             cfg.core_mhz = 0;
                             cfg.power_w = 0;
+                            if s != stock {
+                                // stock now: a startup task must not bring old settings back
+                                *PENDING_AUTOSTART.lock().unwrap_or_else(|e| e.into_inner()) = Some(None);
+                            }
                             step(S_OPT, St::Ok, if s == stock { "stock is best" } else { "kept stock (your choice)" });
                             update(|u| {
                                 u.steps[S_CLOCK].0 = clock_label(cfg.ndiv);
@@ -668,30 +672,38 @@ mod win {
                             cfg.max_mem_temp = opts.max_mem_temp;
                             cfg.profile = opts.profile;
                             cfg.depth = opts.depth;
-                            let every_start = ask(&format!(
-                                "Apply these settings automatically at every startup?\n\n\
-                                 No test is run then: the saved power limit ({}) and core clock ({}) are set about a minute after Windows starts.{}\n\n\
-                                 Yes: at every startup.\nNo: {}.",
-                                if cfg.power_w > 0 { format!("{} W", cfg.power_w) } else { "stock".into() },
-                                if cfg.core_mhz > 0 { format!("{} MHz", cfg.core_mhz) } else { "stock".into() },
-                                if s.ndiv != stock.ndiv { " The memory clock is applied by RunV100 itself, not at startup." } else { "" },
-                                if no_helper() { "only until the next reboot" } else { "saved, applied when you run RunV100" }
-                            ));
+                            // the startup task sets only the power limit and core clock
+                            let at_startup = cfg.power_w > 0 || cfg.core_mhz > 0;
+                            let every_start = at_startup
+                                && ask(&format!(
+                                    "Apply these settings automatically at every startup?\n\n\
+                                     No test is run then: the saved power limit ({}) and core clock ({}) are set a minute or two after Windows starts.{}\n\
+                                     The startup task is set up only if this run's final checks pass.\n\n\
+                                     Yes: at every startup.\nNo: {}.",
+                                    if cfg.power_w > 0 { format!("{} W", cfg.power_w) } else { "stock".into() },
+                                    if cfg.core_mhz > 0 { format!("{} MHz", cfg.core_mhz) } else { "stock".into() },
+                                    if s.ndiv != stock.ndiv { " The memory clock is applied by RunV100 itself, not at startup." } else { "" },
+                                    if no_helper() { "only until the next reboot" } else { "saved, applied when you run RunV100" }
+                                ));
                             if no_helper() && !every_start {
                                 // found with the memory at stock: a later full run (with
                                 // test signing) searches again with the memory included
                                 say("Applied for this session only (until reboot); RunV100.cfg is unchanged.");
                             } else {
-                                match cfg.save() {
+                                let mut file = cfg.clone();
+                                if no_helper() {
+                                    // the memory was not tuned: keep the saved memory target
+                                    if let Ok(old) = Config::load() {
+                                        file.ndiv = old.ndiv;
+                                    }
+                                }
+                                match file.save() {
                                     Ok(path) => say(&format!("Saved to {path} (the old file is RunV100.cfg.bak)")),
                                     Err(e) => say(&format!("Could not save RunV100.cfg ({e}); using the result for this run only")),
                                 }
                             }
-                            let text = cfg.text(" (applied at every startup by RunV100 --apply-saved)");
-                            match set_autostart(if every_start { Some(text.as_str()) } else { None }) {
-                                Ok(t) => say(&format!("Startup: {t}")),
-                                Err(e) => say(&format!("Startup task not changed: {e}")),
-                            }
+                            *PENDING_AUTOSTART.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(if every_start { Some(cfg.text(" (applied at every startup by RunV100 --apply-saved)")) } else { None });
                             step(S_OPT, St::Ok, &if opts.profile.per_watt() { format!("work per watt {score:.0}%") } else { format!("AI score {score:.0}") });
                             update(|u| {
                                 u.steps[S_CLOCK].0 = clock_label(cfg.ndiv);
@@ -843,14 +855,17 @@ mod win {
             step(S_CHECK, St::Ok, "ECC clean");
             let note = REBOOT_NOTE.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
             let bench_line = if bench_line.is_empty() { String::new() } else { format!("\n{bench_line}") };
+            let startup = finish_autostart();
+            let lasts = if startup.contains("every startup (no test)") { "" } else { "\nCore clock and power last until reboot." };
             return Ok(format!(
-                "Memory at stock (test signing is off). ECC clean.{bench_line}\n{note}\nCore clock and power last until reboot. Safe to close this window."
+                "Memory at stock (test signing is off). ECC clean.{bench_line}\n{note}{startup}{lasts} Safe to close this window."
             ));
         }
         let summary = final_check(Some(ndiv), &baseline).map_err(|e| (S_CHECK, e, true))?;
         step(S_CHECK, St::Ok, "passed");
         let bench_line = if bench_line.is_empty() { String::new() } else { format!("\n{bench_line}") };
-        Ok(format!("{summary}{bench_line}\nECC clean, watchdog running. Safe to close this window."))
+        let startup = finish_autostart();
+        Ok(format!("{summary}{bench_line}{startup}\nECC clean, watchdog running. Safe to close this window."))
     }
 
     /// Reads the clock back from every card and checks ECC and the watchdog.
@@ -915,6 +930,12 @@ mod win {
         }
         say(&format!("FAILED: {why}"));
         let mut text = why.to_string();
+        if applied {
+            // settings that failed are not applied again at the next startup
+            cancel_autostart();
+        } else {
+            PENDING_AUTOSTART.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
         if applied && no_helper() {
             say("Putting the core clock and power limit back to default...");
             reset_board_knobs();
@@ -980,9 +1001,10 @@ mod win {
             Choice::Uninstall => uninstall(),
         };
         reset_board_knobs();
+        cancel_autostart(); // stock from here, also after the next startup
         if code == 0 {
             let what = match choice {
-                Choice::Restore => "Stock clocks restored (877.5 MHz).",
+                Choice::Restore => "Stock clocks restored (877.5 MHz); the startup task, if any, was removed.",
                 Choice::Uninstall => "Restored and removed. Test signing is still on: run 'bcdedit /set testsigning off' as Administrator and reboot if you no longer need it.",
             };
             banner(BannerKind::Pass, "DONE", &format!("{what}\nSafe to close this window."));

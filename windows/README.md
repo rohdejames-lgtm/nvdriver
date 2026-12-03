@@ -196,8 +196,9 @@ and writes the memory-test result, bandwidth and the temperature trace. It
 checks for levelling off only after 60 s, so give it more than the default
 60 s (300 is a good test). Neither changes any setting.
 
-`RunV100.exe --efficiency result.txt [depth]` (depth 1-10, default 3; the old
-word `thorough` means 9) runs the efficiency search
+`RunV100.exe --efficiency [result.txt] [depth]` (depth 1-10, default 3; a
+lone number is the depth; the old word `thorough` means 9) runs the
+efficiency search
 without the helper driver, so it works with test signing off and needs no
 reboot: the memory stays at stock and only the power limit and core clock
 are tuned. Afterwards power and clocks go back to stock (default) and
@@ -209,22 +210,29 @@ power limit and any raised core clock stay until the next reboot (or
 
 ### Reapplying the settings at every startup (no new test)
 
-After you keep a result, RunV100 asks whether to apply it automatically at
-every startup. **Yes** saves it to `RunV100.cfg` (also with test signing off)
-and creates the scheduled task "RunV100 apply saved settings". About a
-minute after Windows starts, that task runs a copy of RunV100
-(`C:\ProgramData\V100Unlock\RunV100-apply.exe`, with the settings in the
-`RunV100.cfg` beside it) with `--apply-saved`. It sets the saved power limit
-and core clock on every V100 through NVML, without any test, and writes what
-it did to `C:\ProgramData\V100Unlock\apply-saved.txt`. It does nothing if
-the watchdog tripped. The memory clock is not applied by this task (that
-needs the helper driver; RunV100 itself applies it when you run it).
-**No** removes the task if one exists.
+After you keep a result that changes the power limit or core clock, RunV100
+asks whether to apply it automatically at every startup. **Yes** saves it to
+`RunV100.cfg` (with test signing off the saved memory target is kept as it
+was) and, once the run's final checks pass, creates the scheduled task
+"RunV100 apply saved settings". A minute or two after Windows starts, that
+task runs a copy of RunV100 (`C:\Program Files\V100Unlock\RunV100-apply.exe`,
+with the settings in the `RunV100.cfg` beside it; only administrators can
+write to that folder) with `--apply-saved`. It sets the saved power limit
+and core clock on every V100 through NVML, without any test, and writes
+what it did to `C:\ProgramData\V100Unlock\apply-saved.txt`. It changes
+nothing if the watchdog tripped, or if a card has uncorrected ECC errors or
+a page retirement pending. The memory clock is not applied by this task
+(that needs the helper driver; RunV100 itself applies it when you run it).
+
+The task is removed (with its copy) when you answer **No**, when you go back
+to stock, when a run fails after its settings were applied, and by Restore
+stock and Uninstall.
 
 From an Administrator prompt: `RunV100.exe --autostart on` turns the task on
 with the settings in the `RunV100.cfg` next to that exe, and
-`RunV100.exe --autostart off` removes it (result in `autostart.txt` in the
-same data folder). You can also delete the task in Task Scheduler.
+`RunV100.exe --autostart off` removes it (result in
+`C:\ProgramData\V100Unlock\autostart.txt`). You can also delete the task
+in Task Scheduler.
 
 RunV100 is a window program that asks for Administrator rights, so these
 commands return to the prompt at once and keep running in the background.

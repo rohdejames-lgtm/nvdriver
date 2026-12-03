@@ -802,13 +802,30 @@ fn load_cli(args: &[String]) -> i32 {
 /// the result and the full log to `file` (default efficiency.txt in the
 /// data folder). Exit 0 when a setting was found, 2 otherwise.
 fn efficiency_cli(args: &[String]) -> i32 {
-    let path = args.first().cloned().unwrap_or_else(|| data_dir().join("efficiency.txt").display().to_string());
-    // a depth number, or the old word "thorough" (depth 9)
-    let depth = match args.get(1).map(|a| a.trim().to_ascii_lowercase()) {
-        Some(a) if a == "thorough" => 9,
-        Some(a) => a.parse::<u8>().map(|d| d.clamp(1, 10)).unwrap_or(tune::Depth::DEFAULT),
-        None => tune::Depth::DEFAULT,
+    // [file] [depth]: a lone number is the depth; "thorough" means depth 9
+    let depth_of = |a: &str| -> Option<u8> {
+        let a = a.trim().to_ascii_lowercase();
+        if a == "thorough" {
+            return Some(9);
+        }
+        a.parse::<u32>().ok().map(|d| d.clamp(1, 10) as u8)
     };
+    let (path, depth) = match args {
+        [] => (None, None),
+        [one] => match depth_of(one) {
+            Some(d) => (None, Some(d)),
+            None => (Some(one.clone()), None),
+        },
+        [file, d, ..] => match depth_of(d) {
+            Some(d) => (Some(file.clone()), Some(d)),
+            None => {
+                let _ = std::fs::write(file, format!("result=none\r\nerror=depth must be 1-10, not '{d}'\r\n"));
+                return 2;
+            }
+        },
+    };
+    let path = path.unwrap_or_else(|| data_dir().join("efficiency.txt").display().to_string());
+    let depth = depth.unwrap_or(tune::Depth::DEFAULT);
     let opts = Options {
         bench: false,
         optimize: true,
@@ -1462,42 +1479,101 @@ fn reset_board_knobs() {
 /// The name of the startup task that reapplies the saved settings.
 const AUTOSTART_TASK: &str = "RunV100 apply saved settings";
 
-/// The copy of RunV100 the startup task runs. It lives in the data folder
-/// because the task runs as SYSTEM before anyone logs in, when a drive
-/// such as X: may not be there yet; its RunV100.cfg sits next to it.
-fn autostart_exe() -> PathBuf {
-    data_dir().join("RunV100-apply.exe")
+/// The copy of RunV100 the startup task runs, with its RunV100.cfg beside
+/// it. The task runs as SYSTEM before anyone logs in, when a drive such as
+/// X: may not be there yet, so the copy lives on C:, in Program Files: only
+/// administrators can write there, so no user can plant a program or DLL
+/// next to it that SYSTEM would then load.
+fn autostart_dir() -> PathBuf {
+    let root = std::env::var_os("ProgramFiles").unwrap_or_else(|| "C:\\Program Files".into());
+    Path::new(&root).join("V100Unlock")
 }
 
-/// Turns the startup task on (copying this exe and `cfg_text` to the data
-/// folder) or off. Needs administrator rights.
+fn autostart_exe() -> PathBuf {
+    autostart_dir().join("RunV100-apply.exe")
+}
+
+fn schtasks(args: &[&str]) -> Option<(i32, String)> {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    let exe = Path::new(&root).join("System32\\schtasks.exe");
+    run_timed(&exe.display().to_string(), args, Duration::from_secs(30))
+}
+
+/// Turns the startup task on (copying this exe and `cfg_text` to
+/// [`autostart_dir`]) or off (removing the task and the copy). Needs
+/// administrator rights.
 fn set_autostart(on: Option<&str>) -> Result<String, String> {
+    let exe = autostart_exe();
+    let cfg = exe.with_file_name("RunV100.cfg");
     if let Some(cfg_text) = on {
-        let exe = autostart_exe();
-        std::fs::copy(exe_path(), &exe).map_err(|e| format!("cannot copy RunV100 to {}: {e}", exe.display()))?;
-        let cfg = exe.with_file_name("RunV100.cfg");
+        let dir = autostart_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        if exe_path() != exe {
+            // replaced, not overwritten in place, so no old owner or ACL carries over
+            let _ = std::fs::remove_file(&exe);
+            std::fs::copy(exe_path(), &exe).map_err(|e| format!("cannot copy RunV100 to {}: {e}", exe.display()))?;
+        }
+        let _ = std::fs::remove_file(&cfg);
         std::fs::write(&cfg, cfg_text).map_err(|e| format!("cannot write {}: {e}", cfg.display()))?;
-        let exe_text = exe.display().to_string();
-        let run = if exe_text.contains(' ') { format!("\"{exe_text}\" --apply-saved") } else { format!("{exe_text} --apply-saved") };
-        match run_timed(
-            "schtasks.exe",
-            &["/Create", "/TN", AUTOSTART_TASK, "/SC", "ONSTART", "/DELAY", "0001:00", "/RU", "SYSTEM", "/RL", "HIGHEST", "/F", "/TR", &run],
-            Duration::from_secs(30),
-        ) {
-            Some((0, _)) => Ok(format!("At every startup, task \"{AUTOSTART_TASK}\" applies {}", cfg.display())),
+        let run = format!("\"{}\" --apply-saved", exe.display());
+        match schtasks(&["/Create", "/TN", AUTOSTART_TASK, "/SC", "ONSTART", "/DELAY", "0001:00", "/RU", "SYSTEM", "/RL", "HIGHEST", "/F", "/TR", &run]) {
+            Some((0, _)) => Ok(format!("at every startup, task \"{AUTOSTART_TASK}\" applies {}", cfg.display())),
             Some((code, out)) => Err(format!("schtasks failed ({code}): {}", out.trim())),
             None => Err("schtasks did not run".into()),
         }
     } else {
-        let exists = matches!(run_timed("schtasks.exe", &["/Query", "/TN", AUTOSTART_TASK], Duration::from_secs(30)), Some((0, _)));
-        if !exists {
-            return Ok("no startup task to remove".into());
+        let exists = matches!(schtasks(&["/Query", "/TN", AUTOSTART_TASK]), Some((0, _)));
+        let removed = if !exists {
+            Ok("no startup task to remove".into())
+        } else {
+            match schtasks(&["/Delete", "/TN", AUTOSTART_TASK, "/F"]) {
+                Some((0, _)) => Ok(format!("startup task \"{AUTOSTART_TASK}\" removed")),
+                Some((code, out)) => Err(format!("schtasks failed ({code}): {}", out.trim())),
+                None => Err("schtasks did not run".into()),
+            }
+        };
+        if removed.is_ok() && exe_path() != exe {
+            let _ = std::fs::remove_file(&cfg);
+            let _ = std::fs::remove_file(&exe);
         }
-        match run_timed("schtasks.exe", &["/Delete", "/TN", AUTOSTART_TASK, "/F"], Duration::from_secs(30)) {
-            Some((0, _)) => Ok(format!("startup task \"{AUTOSTART_TASK}\" removed")),
-            Some((code, out)) => Err(format!("schtasks failed ({code}): {}", out.trim())),
-            None => Err("schtasks did not run".into()),
+        removed
+    }
+}
+
+/// A startup-task change waiting for the run's final check (Some(None):
+/// remove the task; Some(Some(cfg text)): create it).
+static PENDING_AUTOSTART: Mutex<Option<Option<String>>> = Mutex::new(None);
+
+/// Carries out the pending startup-task change. Called once the run passed.
+fn finish_autostart() -> String {
+    let Some(change) = PENDING_AUTOSTART.lock().unwrap_or_else(|e| e.into_inner()).take() else { return String::new() };
+    match set_autostart(change.as_deref()) {
+        Ok(t) => {
+            say(&format!("Startup: {t}"));
+            if change.is_some() {
+                if let Some(why) = tripped() {
+                    say(&format!("Note: the watchdog trip flag is set ({why}); the startup task skips until it is cleared (run RunV100 with test signing on)."));
+                    return "\nThe startup task is set, but it skips while the watchdog trip flag is set.".into();
+                }
+                "\nThese settings are applied at every startup (no test).".into()
+            } else {
+                String::new()
+            }
         }
+        Err(e) => {
+            say(&format!("Startup task not changed: {e}"));
+            format!("\nStartup task not changed: {e}")
+        }
+    }
+}
+
+/// After a failure: drops a pending change and removes the startup task,
+/// so settings that failed are not applied at the next startup.
+fn cancel_autostart() {
+    PENDING_AUTOSTART.lock().unwrap_or_else(|e| e.into_inner()).take();
+    match set_autostart(None) {
+        Ok(t) => say(&format!("Startup: {t}")),
+        Err(e) => say(&format!("Startup task could not be removed: {e}")),
     }
 }
 
@@ -1557,6 +1633,17 @@ fn apply_saved_cli() -> i32 {
                 }
             }
         };
+        // like a normal run: no change on a card with uncorrected errors
+        // this boot or a page retirement pending
+        for id in &ids {
+            match read_ecc(id) {
+                Some(e) if e.uncorrected > 0 || e.pending => {
+                    return Err(format!("not applied: {id} has uncorrected ECC errors or a page retirement pending; run RunV100 to check the cards"));
+                }
+                Some(_) => {}
+                None => return Err(format!("not applied: cannot read the ECC counters of {id}")),
+            }
+        }
         let mut failed = 0;
         for id in &ids {
             let h = match nvml.handle(id) {
@@ -1736,10 +1823,16 @@ fn lab_command(hwnd: HWND, id: i32, code: u32) -> bool {
                 let mut p = POINT { x: 0, y: 0 };
                 let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
                 let h = child(ID_DEPTH);
-                GetCursorPos(&mut p) != 0 && ScreenToClient(h, &mut p) != 0 && GetClientRect(h, &mut r) != 0 && p.x < r.right / 3
+                GetCursorPos(&mut p) != 0
+                    && ScreenToClient(h, &mut p) != 0
+                    && GetClientRect(h, &mut r) != 0
+                    && (0..r.right / 3).contains(&p.x)
+                    && (0..r.bottom).contains(&p.y)
             };
+            // a click on the right, or Space/Enter, raises it; past 10 it
+            // wraps to 1, so the keyboard reaches every depth
             lab(|l| {
-                l.depth = if lower { l.depth.saturating_sub(1).max(1) } else { (l.depth + 1).min(10) };
+                l.depth = if lower { l.depth.saturating_sub(1).max(1) } else if l.depth >= 10 { 1 } else { l.depth + 1 };
                 l.countdown = -1;
             });
             unsafe { InvalidateRect(child(ID_DEPTH), std::ptr::null(), 0) };

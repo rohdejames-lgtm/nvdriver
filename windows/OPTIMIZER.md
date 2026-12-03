@@ -22,7 +22,7 @@ on any of this.
    - The starting point is each card's own stock: FHHL 60, most V100s 65, V100S 82. A V100S therefore skips this phase.
 4. **Core.** The application clock goes up NVIDIA's supported list (6 clocks from the default to the max at the default depth, up to 16 at depth 10). Heat or errors end the walk.
 5. **Power.** If heat stopped the core walk, lower power limits are tried at the next clock, which often nets more speed. If not, and the card allows more than its default, higher limits are tried and kept only if they help.
-6. **Confirm (depth 5 and up).** The top 1 to 4 distinct settings run once more. The pick then uses each setting's average score, and a setting that fails its rerun is dropped.
+6. **Confirm (depth 5 and up).** The top 1 to 4 distinct settings run once more. Then, while the pick would be a setting measured only once, that setting runs again (up to as many reruns again). The pick uses each setting's average score, only settings measured at least twice can win, and a setting that fails a rerun is dropped.
 7. **Pick.** The fastest setting wins. But among settings within 1 point (about 1%) of it, the one with the least power wins, then the lowest memory clock, then the lowest core clock: the same speed for less heat and less stress.
 8. **Soak.** The pick runs for the depth's soak time (2 minutes at the default depth). If it fails, the core and then the memory step down, for up to 4 soaks. A card that had to be cooled at stock keeps its cooled setting only if that passes a soak too; otherwise the run ends at stock. A failed soak never raises power.
 
@@ -81,7 +81,7 @@ Longer trials average out more noise in the power and bandwidth readings; more c
 | 9 | 2 min | 25 min | 12 min | 12 | 5 W | 3 |
 | 10 | 3 min | 30 min | 15 min | 16 | 5 W | 4 |
 
-Depth 3 is the old quick search and depth 9 is close to the old Thorough mode. The window shows a rough run time for the chosen depth.
+Depth 3 is the old quick search. Depth 9 has the old Thorough mode's 2-minute trials but tries more settings, so it takes longer. The window shows a rough run time for the chosen depth.
 
 To reapply a kept result at every startup without testing again, see "Reapplying the settings at every startup" in [README.md](README.md).
 

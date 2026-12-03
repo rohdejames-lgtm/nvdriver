@@ -192,7 +192,8 @@ pub struct Limits {
 }
 
 /// How long and how finely a search runs, from depth 1 (fast) to 10 (slow,
-/// most in depth). Depth 3 is the old quick search, 9 the old thorough one.
+/// most in depth). Depth 3 is the old quick search; depth 9 has the old
+/// thorough mode's 2-minute trials but searches more (and takes longer).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Depth {
     pub level: u8,
@@ -230,8 +231,12 @@ impl Depth {
     /// A rough run time in minutes for a search that walks `memory_steps`
     /// memory clocks (0 when the memory stays at stock).
     pub fn minutes(&self, memory_steps: usize, per_watt: bool) -> u64 {
-        let power = 3 + if per_watt && self.fine_step_w < POWER_STEP_W { 2 * (POWER_STEP_W / self.fine_step_w - 1) as usize } else { 0 };
-        let trials = memory_steps + (self.cores - 1) + power + self.confirm;
+        let fine = self.fine_step_w.max(1);
+        // the efficiency walk usually takes about 4 steps, then both sides
+        // of the best one at each fine step under 25 W
+        let power = if per_watt { 4 + if fine < POWER_STEP_W { 2 * ((POWER_STEP_W - 1) / fine) as usize } else { 0 } } else { 3 };
+        // confirm: the reruns plus about as many again while the pick settles
+        let trials = memory_steps + self.cores.saturating_sub(1) + power + 2 * self.confirm;
         // trials plus a little time to apply each setting
         (self.warmup_s + trials as u64 * (self.trial_s + 8) + self.soak_s).div_ceil(60)
     }
@@ -619,6 +624,26 @@ pub fn optimize(
                 Verdict::Stopped => return done(best, trials, true),
                 _ => eligible.retain(|e| e.setting != c.setting),
             }
+        }
+        // then until the pick is a setting measured at least twice: the
+        // cheapest-within-the-noise rule may land on one not in the top few
+        for _ in 0..limits.confirm {
+            let Some(p) = pick(&eligible, |t| sc(t)) else { break };
+            if eligible.iter().filter(|e| e.setting == p.setting).count() >= 2 {
+                break;
+            }
+            let t = run(rig, p.setting, Phase::Confirm, &mut trials, Some(&reference));
+            match t.verdict {
+                Verdict::Pass => eligible.push(t),
+                Verdict::Stopped => return done(best, trials, true),
+                _ => eligible.retain(|e| e.setting != p.setting),
+            }
+        }
+        // only settings measured twice can win, if any are left
+        let twice: Vec<Trial> =
+            eligible.iter().filter(|t| eligible.iter().filter(|e| e.setting == t.setting).count() >= 2).copied().collect();
+        if !twice.is_empty() {
+            eligible = twice;
         }
         if eligible.is_empty() {
             eligible.push(start);
@@ -1138,9 +1163,11 @@ mod tests {
         let lim = Limits { profile: Profile::Efficient, confirm: 2, ..limits() };
         let first = optimize(&mut rig, &lim, &mut |_, _, _| {}).unwrap();
         let confirmed: Vec<Setting> = rig.log.iter().filter(|(_, p)| *p == Phase::Confirm).map(|(s, _)| *s).collect();
-        assert_eq!(confirmed.len(), 2);
+        assert!(confirmed.len() >= 2);
         assert_ne!(confirmed[0], confirmed[1]);
         assert!(confirmed.contains(&first.best.setting), "the winner was measured twice");
+        let measured = rig.log.iter().filter(|(s, p)| *s == first.best.setting && *p != Phase::Soak).count();
+        assert!(measured >= 2, "the pick was measured at least twice");
 
         // the same search where every top candidate fails its rerun
         let mut rig = Fake::new();
