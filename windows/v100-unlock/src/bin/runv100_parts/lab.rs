@@ -2852,7 +2852,7 @@ fn paint_manual(hdc: HDC, g: &Gdi) {
     rounded(hdc, rect(MAN_CORE_X, y + 2, MAN_CORE_X + 60, y + 32), s(8), rgb(LOG_BG), rgb((70, 76, 88)));
     text(hdc, "MHz", rect(MAN_CORE_X + 64, y, MAN_CORE_X + 104, y + 34), g.body, rgb(MUTED), DT_SINGLELINE | DT_VCENTER | DT_LEFT);
     text(hdc, &note, rect(MAN_NOTE_X, y, CW - 140, y + 34), g.small, rgb(if failed { RED } else { MUTED }),
-        DT_VCENTER | DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
 }
 
 fn read_edit(id: i32) -> String {
