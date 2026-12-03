@@ -345,9 +345,9 @@ fn build() {
     send(WORKLOAD, CB_SETCURSEL, [Workload::Llm, Workload::Balanced, Workload::Training].iter().position(|&x| x == prefs.workload).unwrap_or(0), 0);
 
     label("Depth: 1 = quick run ... 10 = finds the most perfect settings", (24, 296, 440, 20), 0, 0);
-    make("BUTTON", "Also tune voltage with mVolt+ (advanced, depth 4+, needs mVolt+ and administrator)", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP as u32, 0, (470, 270, 390, 22), USE_VOLT, Some(0));
+    make("BUTTON", "Tune voltage too, via mVolt+ (depth 4+, run as admin)", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP as u32, 0, (470, 270, 390, 22), USE_VOLT, Some(0));
     set_checked(USE_VOLT, prefs.use_volt);
-    make("BUTTON", "Allow raising voltage (voltage boost). Off = voltage only goes down", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP as u32, 0, (470, 294, 390, 22), ALLOW_OVER, Some(0));
+    make("BUTTON", "Allow voltage boost (off = voltage only goes down)", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP as u32, 0, (470, 294, 390, 22), ALLOW_OVER, Some(0));
     set_checked(ALLOW_OVER, prefs.allow_overvolt);
     make("msctls_trackbar32", "", (TBS_AUTOTICKS as u32) | WS_TABSTOP as u32, 0, (24, 318, 560, 34), DEPTH, Some(0));
     send(DEPTH, TBM_SETRANGE, 1, ((10 << 16) | 1) as isize);
@@ -365,7 +365,7 @@ fn build() {
     label("", (24, 446, 836, 20), LIVE, 0);
     make("EDIT", "", (ES_MULTILINE as u32) | (ES_READONLY as u32) | (ES_AUTOVSCROLL as u32) | (WS_VSCROLL as u32) | WS_BORDER as u32, 0, (24, 470, 836, 150), LOG, Some(0));
     label(
-        "Voltage: NVIDIA does not let programs set voltage directly on GeForce cards. The core and memory offsets move the voltage/frequency curve, which is how voltage is tuned.",
+        "Voltage: NVIDIA does not let programs set voltage directly. Without mVolt+ the core and memory offsets move the voltage/frequency curve. With the box above ticked (depth 4+), GpuTune also drives the voltage limits through mVolt+.",
         (24, 626, 836, 40),
         NOTE,
         0,
