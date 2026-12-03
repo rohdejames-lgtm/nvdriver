@@ -679,6 +679,7 @@ pub struct Nvml {
     default_app_clock: unsafe extern "C" fn(Ptr, u32, *mut u32) -> i32,
     set_app_clocks: unsafe extern "C" fn(Ptr, u32, u32) -> i32,
     reset_app_clocks: unsafe extern "C" fn(Ptr) -> i32,
+    app_clock: Option<unsafe extern "C" fn(Ptr, u32, *mut u32) -> i32>,
     ecc_total: unsafe extern "C" fn(Ptr, u32, u32, *mut u64) -> i32,
     retired_pending: unsafe extern "C" fn(Ptr, *mut u32) -> i32,
     error_string: unsafe extern "C" fn(i32) -> *const c_char,
@@ -765,6 +766,7 @@ impl Nvml {
             default_app_clock: sym!(lib, "nvmlDeviceGetDefaultApplicationsClock"),
             set_app_clocks: sym!(lib, "nvmlDeviceSetApplicationsClocks"),
             reset_app_clocks: sym!(lib, "nvmlDeviceResetApplicationsClocks"),
+            app_clock: optional(lib, "nvmlDeviceGetApplicationsClock"),
             ecc_total: sym!(lib, "nvmlDeviceGetTotalEccErrors"),
             retired_pending: sym!(lib, "nvmlDeviceGetRetiredPagesPendingStatus"),
             error_string: sym!(lib, "nvmlErrorString"),
@@ -909,6 +911,13 @@ impl Nvml {
         let mut mem = 0u32;
         unsafe { (self.default_app_clock)(d, CLOCK_MEM, &mut mem) };
         self.ok(unsafe { (self.set_app_clocks)(d, mem, mhz) }, "set application clocks")
+    }
+
+    /// The core application clock set now, MHz.
+    pub fn core_now(&self, h: Handle) -> Option<u32> {
+        let f = self.app_clock?;
+        let mut mhz = 0u32;
+        (unsafe { f(h as Ptr, CLOCK_GRAPHICS, &mut mhz) } == 0 && mhz > 0).then_some(mhz)
     }
 
     pub fn reset_core(&self, h: Handle) -> Result<(), String> {

@@ -120,6 +120,7 @@ mod win {
             Some("--load") => return load_cli(&args[1..]),
             Some("--efficiency") => return efficiency_cli(&args[1..]),
             Some("--apply-saved") => return apply_saved_cli(),
+            Some("--set") => return set_cli(&args[1..]),
             Some("--autostart") => return autostart_cli(&args[1..]),
             Some("--conflicts") => {
                 let found = conflicting_programs();
@@ -649,17 +650,17 @@ mod win {
                             ))
                         };
                         if !keep {
+                            // back to what RunV100.cfg says (the saved power
+                            // limit and core clock, which the startup task
+                            // also applies), with the memory at stock
+                            let (power_w, core_mhz) = saved_knobs();
                             if s != stock {
-                                say("Going back to stock, as chosen. RunV100.cfg is unchanged.");
+                                say(&format!("Going back to the saved settings ({}), as chosen. RunV100.cfg is unchanged.", knobs_text(power_w, core_mhz)));
                             }
                             cfg.ndiv = stock_ndiv() as u32;
-                            cfg.core_mhz = 0;
-                            cfg.power_w = 0;
-                            if s != stock {
-                                // stock now: a startup task must not bring old settings back
-                                *PENDING_AUTOSTART.lock().unwrap_or_else(|e| e.into_inner()) = Some(None);
-                            }
-                            step(S_OPT, St::Ok, if s == stock { "stock is best" } else { "kept stock (your choice)" });
+                            cfg.core_mhz = core_mhz;
+                            cfg.power_w = power_w;
+                            step(S_OPT, St::Ok, if s == stock { "stock is best" } else { "kept the saved settings (your choice)" });
                             update(|u| {
                                 u.steps[S_CLOCK].0 = clock_label(cfg.ndiv);
                                 u.subtitle = "Stock settings".into();
@@ -715,10 +716,11 @@ mod win {
                     Err(e) if e.starts_with(TOO_HOT_AT_STOCK) => {
                         // not a fault, but no overclock either: this run stays at stock
                         say(&format!("Optimizer: {e}."));
-                        say("For this run the memory, core and power stay at stock; RunV100.cfg is unchanged.");
+                        let (power_w, core_mhz) = saved_knobs();
+                        say(&format!("For this run the memory stays at stock and the core and power go back to the saved settings ({}); RunV100.cfg is unchanged.", knobs_text(power_w, core_mhz)));
                         cfg.ndiv = stock_ndiv() as u32;
-                        cfg.core_mhz = 0;
-                        cfg.power_w = 0;
+                        cfg.core_mhz = core_mhz;
+                        cfg.power_w = power_w;
                         step(S_OPT, St::Skip, "too hot even at stock");
                         update(|u| {
                             u.steps[S_CLOCK].0 = clock_label(cfg.ndiv);
@@ -1015,6 +1017,20 @@ mod win {
             banner(BannerKind::Fail, "FAIL", "Restore did not succeed. Reboot to return stock clocks.\nPress \"Copy debug log\" and paste it to get help.");
         }
         update(|u| u.busy = false);
+    }
+
+    /// The power limit and core clock saved in RunV100.cfg (0 = stock).
+    fn saved_knobs() -> (u32, u32) {
+        Config::load().map_or((0, 0), |c| (c.power_w, c.core_mhz))
+    }
+
+    fn knobs_text(power_w: u32, core_mhz: u32) -> String {
+        match (power_w, core_mhz) {
+            (0, 0) => "stock".into(),
+            (p, 0) => format!("{p} W, stock core clock"),
+            (0, c) => format!("stock power limit, core {c} MHz"),
+            (p, c) => format!("{p} W, core {c} MHz"),
+        }
     }
 
     fn uninstall() -> i32 {
@@ -1762,6 +1778,8 @@ mod win {
         MAIN_HWND.store(hwnd as usize, Ordering::Release);
 
         if let Some((path, mode)) = preview {
+            PREVIEW.store(true, Ordering::Relaxed);
+            manual_demo();
             demo_state(mode);
             unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
             apply_update(hwnd);
@@ -1995,6 +2013,9 @@ mod win {
     }
 
     fn send_choice(choice: Choice) {
+        if manual().saving {
+            return; // a Save is changing the cards: Restore/Uninstall wait for it
+        }
         if let Some(tx) = CHOICE.lock().unwrap_or_else(|e| e.into_inner()).take() {
             update(|u| {
                 u.busy = true;

@@ -208,6 +208,26 @@ two to three hours. It cannot be stopped cleanly: if it is killed, the lowered
 power limit and any raised core clock stay until the next reboot (or
 `nvidia-smi -pl 250` and `nvidia-smi -rac` as Administrator).
 
+### Setting the power limit and core clock yourself
+
+When RunV100 is not busy (after its run, or after a failure), the bottom bar
+shows **Power [ ] W**, **Core [ ] MHz** and **Save**. The boxes show what the
+card runs at now. Type a power limit inside the card's range (shown to the
+right, for example 100–250 W) and a core clock; an empty box means stock.
+NVIDIA accepts only the core clocks the card lists, so a typed clock is moved
+to the nearest one (the log says so). **Save** sets both on every V100 at
+once, writes them to `RunV100.cfg` and creates the startup task below, so
+they come back after every reboot. Saving stock values (both boxes empty or
+at stock) removes the startup task. Nothing is saved on a card with
+uncorrected ECC errors or a page retirement pending.
+
+The same from a prompt: `RunV100.exe --set 200 1290` (`stock` for either
+value), result in `C:\ProgramData\V100Unlock\set.txt`.
+
+A later optimizer run whose result you do not keep (or that runs too hot)
+goes back to these saved values, not to stock, and leaves the startup task
+in place.
+
 ### Reapplying the settings at every startup (no new test)
 
 After you keep a result that changes the power limit or core clock, RunV100
@@ -224,9 +244,9 @@ nothing if the watchdog tripped, or if a card has uncorrected ECC errors or
 a page retirement pending. The memory clock is not applied by this task
 (that needs the helper driver; RunV100 itself applies it when you run it).
 
-The task is removed (with its copy) when you answer **No**, when you go back
-to stock, when a run fails after its settings were applied, and by Restore
-stock and Uninstall.
+The task is removed (with its copy) when you answer **No** to applying at
+startup, when you Save stock values, when a run fails after its settings were
+applied, and by Restore stock and Uninstall.
 
 From an Administrator prompt: `RunV100.exe --autostart on` turns the task on
 with the settings in the `RunV100.cfg` next to that exe, and

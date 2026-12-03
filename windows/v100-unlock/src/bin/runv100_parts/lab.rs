@@ -1771,6 +1771,9 @@ const ID_STOP: i32 = 35;
 const ID_DEPTH: i32 = 36;
 const ID_HBM: i32 = 37;
 const ID_PROFILE: i32 = 38;
+const ID_MPOWER: i32 = 39;
+const ID_MCORE: i32 = 40;
+const ID_MSAVE: i32 = 41;
 const TIMER_ANIM: usize = 1;
 const TIMER_COUNT: usize = 2;
 const EN_SETFOCUS: u32 = 0x0100;
@@ -1807,6 +1810,15 @@ fn create_lab_controls(make: MakeChild, g: &Gdi) {
     make("BUTTON", "", button, RX, PROFILE_Y, RR - RX, 30, ID_PROFILE, g.body);
     make("BUTTON", "Start", button, RX, OPT_Y + 166, RR - RX, 34, ID_START, g.bold);
     make("BUTTON", "Stop", button, RX, BUTTON_Y, 120, 34, ID_STOP, g.bold);
+    for (id, x, w) in [(ID_MPOWER, MAN_POWER_X, 52), (ID_MCORE, MAN_CORE_X, 60)] {
+        let edit = make("EDIT", "", WS_TABSTOP | ES_NUMBER_ | ES_CENTER_, x + 4, BUTTON_Y + 6, w - 8, 22, id, g.bold);
+        unsafe {
+            SendMessageW(edit, EM_SETLIMITTEXT, 4, 0);
+            ShowWindow(edit, SW_HIDE);
+        }
+    }
+    let save = make("BUTTON", "Save", button, MAN_SAVE_X, BUTTON_Y, 96, 34, ID_MSAVE, g.bold);
+    unsafe { ShowWindow(save, SW_HIDE) };
 }
 
 /// Left edges of the two temperature boxes.
@@ -1844,6 +1856,7 @@ fn apply_lab_update(hwnd: HWND) {
         for id in [ID_BENCH, ID_OPT, ID_DEPTH, ID_PROFILE, ID_START, ID_STOP] {
             InvalidateRect(child(id), std::ptr::null(), 0);
         }
+        apply_manual_update(hwnd);
         let r = lab_rect();
         InvalidateRect(hwnd, &r, 0);
     }
@@ -1907,6 +1920,11 @@ fn lab_command(hwnd: HWND, id: i32, code: u32) -> bool {
         }
         ID_START => {
             start_lab(hwnd);
+            true
+        }
+        ID_MPOWER | ID_MCORE => true,
+        ID_MSAVE => {
+            manual_save_clicked();
             true
         }
         ID_STOP => {
@@ -2079,6 +2097,14 @@ fn draw_lab_button(item: &DRAWITEMSTRUCT, g: &Gdi) -> bool {
             text(hdc, profile.label(), mid, g.bold, rgb(if active { TEXT } else { MUTED }),
                 DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
             text(hdc, "change ›", pad, g.small, rgb(GOLD), DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+            true
+        }
+        ID_MSAVE => {
+            let saving = manual().saving;
+            fill(hdc, r, rgb(BG));
+            let face = if saving { (70, 64, 50) } else if down { (170, 140, 86) } else { GOLD };
+            rounded(hdc, r, s(10), rgb(face), rgb(face));
+            text(hdc, if saving { "Saving..." } else { "Save" }, r, g.bold, rgb((20, 18, 14)), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             true
         }
         ID_START => {
@@ -2350,7 +2376,9 @@ fn paint_lab(hdc: HDC, g: &Gdi, u: &Ui) {
         // 100 = stock
         let y = chart.bottom - ((chart.bottom - chart.top) as f64 * (100.0 / top)) as i32;
         fill(hdc, RECT { left: chart.left, top: y, right: chart.right, bottom: y + 1 }, rgb(MUTED));
-    }    paint_chip(hdc, g, l);
+    }
+    paint_manual(hdc, g);
+    paint_chip(hdc, g, l);
 }
 
 // ==========================================================================
@@ -2651,4 +2679,315 @@ fn demo_lab(mode: &str, u: &mut Ui) {
             l.countdown = 7;
         }
     }
+}
+
+// ==========================================================================
+// Manual power limit and core clock: typed in the bottom bar, Save applies
+// them now, writes RunV100.cfg and sets the startup task, so they stay
+// ==========================================================================
+
+/// Left edges in the bottom bar (96 dpi): power box, core box, Save.
+const MAN_POWER_X: i32 = 506;
+const MAN_CORE_X: i32 = 640;
+const MAN_SAVE_X: i32 = 760;
+/// Where the note after Save starts.
+const MAN_NOTE_X: i32 = 866;
+
+struct Manual {
+    /// The card's limits were read: the panel can show.
+    ready: bool,
+    /// The panel is on screen (it shows whenever RunV100 is not busy).
+    shown: bool,
+    power_min: u32,
+    power_max: u32,
+    power_default: u32,
+    core_default: u32,
+    cores: Vec<u32>,
+    /// Values for the boxes, put there by the window thread.
+    fill: Option<(String, String)>,
+    saving: bool,
+    /// One line to the right of Save: the range, or the last save's result.
+    note: String,
+    /// The last save failed: the note shows in red.
+    failed: bool,
+}
+
+/// The window is a preview picture: no card is read.
+static PREVIEW: AtomicBool = AtomicBool::new(false);
+
+static MANUAL: Mutex<Manual> = Mutex::new(Manual {
+    ready: false,
+    shown: false,
+    power_min: 0,
+    power_max: 0,
+    power_default: 0,
+    core_default: 0,
+    cores: Vec::new(),
+    fill: None,
+    saving: false,
+    note: String::new(),
+    failed: false,
+});
+
+fn manual() -> std::sync::MutexGuard<'static, Manual> {
+    MANUAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// For the window previews: a panel with typical V100 PCIe values.
+fn manual_demo() {
+    let mut m = manual();
+    m.ready = true;
+    m.shown = true;
+    (m.power_min, m.power_max, m.power_default, m.core_default) = (100, 250, 250, 1230);
+    m.cores = vec![1230, 1290, 1380];
+    m.fill = Some(("200".into(), "1290".into()));
+    m.note = "100–250 W · stock 250 W, 1230 MHz".into();
+}
+
+/// Reads the card's limits and what is set now (or saved) into the boxes.
+fn manual_read() {
+    std::thread::spawn(|| {
+        if manual_load().is_ok() {
+            refresh();
+        }
+    });
+}
+
+fn manual_load() -> Result<(), String> {
+    {
+        let nvml = crate::gpu::Nvml::load()?;
+        let id = find_v100s().into_iter().next().ok_or("no Tesla V100 found")?;
+        let h = nvml.handle(&id)?;
+        let (lo, hi, def, cur) = nvml.power_limits(h).ok_or("NVML cannot read the power limits")?;
+        let (core_def, cores) = nvml.core_clocks(h).unwrap_or((0, Vec::new()));
+        let saved = Config::load().ok();
+        let power = saved.as_ref().map_or(0, |c| c.power_w);
+        let core = saved.as_ref().map_or(0, |c| c.core_mhz);
+        // what the card runs at now; the saved value when the card cannot say
+        let power_box = if cur > 0 { cur } else if power > 0 { power } else { def };
+        let core_box = nvml.core_now(h).unwrap_or(if core > 0 { core } else { core_def });
+        {
+            let mut m = manual();
+            m.ready = true;
+            (m.power_min, m.power_max, m.power_default, m.core_default) = (lo, hi, def, core_def);
+            m.cores = cores;
+            m.fill = Some((power_box.to_string(), if core_box > 0 { core_box.to_string() } else { String::new() }));
+            if !m.failed && !m.note.starts_with("Saved") {
+                m.note = format!("{lo}–{hi} W · stock {def} W, {core_def} MHz");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `RunV100 --set <W|stock> <MHz|stock> [file]`: what Save does in the
+/// window: applies the power limit and core clock now, saves them to
+/// RunV100.cfg and sets the startup task. The result goes to `file`
+/// (default set.txt in the data folder). Exit 0 on success.
+fn set_cli(args: &[String]) -> i32 {
+    let value = |i: usize| {
+        let v = args.get(i).map(|a| a.trim().to_ascii_lowercase()).unwrap_or_default();
+        if v == "stock" { String::new() } else { v }
+    };
+    let path = args.get(2).cloned().unwrap_or_else(|| data_dir().join("set.txt").display().to_string());
+    let result = if args.len() < 2 {
+        Err("usage: RunV100 --set <watts|stock> <core MHz|stock> [file]".to_string())
+    } else {
+        manual_load().and_then(|()| manual_save(&value(0), &value(1)))
+    };
+    let debug = ui().debug.clone();
+    let (text, code) = match result {
+        Ok(note) => (format!("result=saved\r\nnote={note}\r\n"), 0),
+        Err(e) => (format!("result=none\r\nerror={e}\r\n"), 2),
+    };
+    let _ = std::fs::write(&path, format!("{text}\r\n{debug}"));
+    code
+}
+
+/// Shows the panel whenever RunV100 is not busy, and fills the boxes.
+fn apply_manual_update(hwnd: HWND) {
+    let busy = ui().busy;
+    let (show, fill, newly, saving) = {
+        let mut m = manual();
+        let show = !busy && m.ready;
+        // each time the panel comes back (a run finished) it reads the card again
+        let newly = !busy && !m.shown;
+        m.shown = !busy;
+        (show, m.fill.take(), newly, m.saving)
+    };
+    if newly && !PREVIEW.load(Ordering::Relaxed) {
+        manual_read();
+    }
+    unsafe {
+        for id in [ID_MPOWER, ID_MCORE, ID_MSAVE] {
+            ShowWindow(child(id), if show { SW_SHOW } else { SW_HIDE });
+            EnableWindow(child(id), (!saving) as i32);
+        }
+        if let Some((power, core)) = fill {
+            let (p, c) = (wide(&power), wide(&core));
+            SetWindowTextW(child(ID_MPOWER), p.as_ptr());
+            SetWindowTextW(child(ID_MCORE), c.as_ptr());
+        }
+        InvalidateRect(child(ID_MSAVE), std::ptr::null(), 0);
+        let r = RECT { left: s(MAN_POWER_X - 70), top: s(BUTTON_Y - 2), right: s(CW - 140), bottom: s(BUTTON_Y + 38) };
+        InvalidateRect(hwnd, &r, 0);
+    }
+}
+
+/// The labels around the boxes and the note.
+fn paint_manual(hdc: HDC, g: &Gdi) {
+    let (ready, note, failed) = {
+        let m = manual();
+        (m.ready && m.shown, m.note.clone(), m.failed)
+    };
+    if !ready {
+        return;
+    }
+    let y = BUTTON_Y;
+    text(hdc, "Power", rect(MAN_POWER_X - 64, y, MAN_POWER_X - 6, y + 34), g.body, rgb(TEXT), DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+    rounded(hdc, rect(MAN_POWER_X, y + 2, MAN_POWER_X + 52, y + 32), s(8), rgb(LOG_BG), rgb((70, 76, 88)));
+    text(hdc, "W", rect(MAN_POWER_X + 56, y, MAN_POWER_X + 76, y + 34), g.body, rgb(MUTED), DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+    text(hdc, "Core", rect(MAN_CORE_X - 50, y, MAN_CORE_X - 6, y + 34), g.body, rgb(TEXT), DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+    rounded(hdc, rect(MAN_CORE_X, y + 2, MAN_CORE_X + 60, y + 32), s(8), rgb(LOG_BG), rgb((70, 76, 88)));
+    text(hdc, "MHz", rect(MAN_CORE_X + 64, y, MAN_CORE_X + 104, y + 34), g.body, rgb(MUTED), DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+    text(hdc, &note, rect(MAN_NOTE_X, y, CW - 140, y + 34), g.small, rgb(if failed { RED } else { MUTED }),
+        DT_VCENTER | DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+}
+
+fn read_edit(id: i32) -> String {
+    let mut buf = [0u16; 16];
+    let n = unsafe { GetWindowTextW(child(id), buf.as_mut_ptr(), buf.len() as i32) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize]).trim().to_string()
+}
+
+fn manual_save_clicked() {
+    if ui().busy || manual().saving {
+        return;
+    }
+    let (power, core) = (read_edit(ID_MPOWER), read_edit(ID_MCORE));
+    {
+        let mut m = manual();
+        m.saving = true;
+        m.failed = false;
+        m.note = "Saving...".into();
+    }
+    refresh();
+    std::thread::spawn(move || {
+        let result = manual_save(&power, &core);
+        {
+            let mut m = manual();
+            m.saving = false;
+            match &result {
+                Ok(note) => m.note = note.clone(),
+                Err(e) => {
+                    m.failed = true;
+                    m.note = format!("Not saved: {e}");
+                }
+            }
+        }
+        match result {
+            Ok(note) => say(&note),
+            Err(e) => say(&format!("Power/core not saved: {e}")),
+        }
+        manual_read();
+    });
+}
+
+/// What a typed value means: (power W, core MHz), 0 = stock. Errors are
+/// shown to the user as they are.
+fn manual_values(power: &str, core: &str, m: &Manual) -> Result<(u32, u32, Option<u32>), String> {
+    let number = |t: &str, what: &str| -> Result<u32, String> {
+        if t.is_empty() {
+            Ok(0)
+        } else {
+            t.parse::<u32>().map_err(|_| format!("{what} '{t}' is not a number"))
+        }
+    };
+    let mut watts = number(power, "power")?;
+    if watts != 0 && !(m.power_min..=m.power_max).contains(&watts) {
+        return Err(format!("the power limit must be {}–{} W, not {watts} W", m.power_min, m.power_max));
+    }
+    if watts == m.power_default {
+        watts = 0;
+    }
+    let typed = number(core, "core clock")?;
+    let (mut mhz, mut snapped) = (0, None);
+    if typed != 0 {
+        // NVIDIA accepts only the clocks the card lists: the nearest one
+        let near = m.cores.iter().copied().min_by_key(|c| c.abs_diff(typed)).ok_or("the card did not list its core clocks")?;
+        if !(500..=1600).contains(&near) {
+            return Err(format!("{near} MHz is outside 500–1600 MHz"));
+        }
+        if near != typed {
+            snapped = Some(near);
+        }
+        mhz = if near == m.core_default { 0 } else { near };
+    }
+    Ok((watts, mhz, snapped))
+}
+
+/// Applies the values on every V100 now, saves them to RunV100.cfg and sets
+/// (or, at stock, removes) the startup task. Returns the line to show.
+fn manual_save(power: &str, core: &str) -> Result<String, String> {
+    let (watts, mhz, snapped, def_w) = {
+        let m = manual();
+        let (w, c, snapped) = manual_values(power, core, &m)?;
+        (w, c, snapped, m.power_default)
+    };
+    if let Some(near) = snapped {
+        say(&format!("The card does not support a core clock of {core} MHz; the nearest it supports is {near} MHz."));
+    }
+    let nvml = crate::gpu::Nvml::load()?;
+    let ids = find_v100s();
+    if ids.is_empty() {
+        return Err("no Tesla V100 found".into());
+    }
+    // like the startup task: no change on a card with uncorrected errors
+    for id in &ids {
+        match read_ecc(id) {
+            Some(e) if e.uncorrected > 0 || e.pending => {
+                return Err(format!("{id} has uncorrected ECC errors or a page retirement pending"));
+            }
+            Some(_) => {}
+            None => return Err(format!("cannot read the ECC counters of {id}")),
+        }
+    }
+    for id in &ids {
+        let h = nvml.handle(id)?;
+        nvml.set_power(h, if watts > 0 { watts } else { def_w })?;
+        if mhz > 0 {
+            nvml.set_core(h, mhz)?;
+        } else {
+            nvml.reset_core(h)?;
+        }
+    }
+    let shown = |v: u32, unit: &str| if v > 0 { format!("{v} {unit}") } else { "stock".to_string() };
+    say(&format!("Set on {} card(s): power limit {}, core clock {}", ids.len(), shown(watts, "W"), shown(mhz, "MHz")));
+    let mut cfg = Config::load()?;
+    cfg.power_w = watts;
+    cfg.core_mhz = mhz;
+    let path = cfg.save().map_err(|e| format!("cannot write RunV100.cfg: {e}"))?;
+    say(&format!("Saved to {path}"));
+    let startup = if watts > 0 || mhz > 0 {
+        set_autostart(Some(&cfg.text(" (applied at every startup by RunV100 --apply-saved)")))
+    } else {
+        set_autostart(None)
+    };
+    let when = match &startup {
+        Ok(t) => {
+            say(&format!("Startup: {t}"));
+            if watts > 0 || mhz > 0 { "now and at every startup" } else { "stock; nothing is applied at startup" }
+        }
+        Err(e) => {
+            say(&format!("Startup task not changed: {e}"));
+            "now; the startup task could not be set (see the log)"
+        }
+    };
+    let note = format!("Saved: {}, core {} · {when}", shown(watts, "W"), shown(mhz, "MHz"));
+    if startup.is_ok() {
+        if let Some(why) = tripped() {
+            return Ok(format!("{note}. The startup task skips while the watchdog trip flag is set ({why})."));
+        }
+    }
+    Ok(note)
 }
