@@ -465,9 +465,9 @@ mod win {
     /// What to do about other GPU tools that are running.
     #[derive(Clone, Copy, PartialEq, Debug)]
     enum Conflicts {
-        /// None running (any more).
+        /// Full run, no other GPU tools running.
         Clear,
-        /// Run everything with them running.
+        /// Full run with other GPU tools running.
         Anyway,
         /// Run only the Performance Lab: no helper driver, memory at stock.
         LabOnly,
@@ -476,59 +476,74 @@ mod win {
 
     const BTN_LAB: i32 = 1001;
     const BTN_RETRY: i32 = 1002;
-    const BTN_ANYWAY: i32 = 1003;
+    const BTN_FULL: i32 = 1003;
 
-    /// Warns about other GPU tuning programs until they are closed, or the
-    /// user chooses to run the lab only, or everything anyway.
+    /// The start question, every run: the Performance Lab only (the default)
+    /// or the full run, with any other GPU tools that are running listed.
     fn check_conflicts() -> Conflicts {
-        if test_auto_on() && test_auto("path").as_deref() != Some("normal") {
+        if test_auto_on() {
+            if test_auto("path").as_deref() == Some("normal") {
+                say("Test auto: full run");
+                return Conflicts::Clear;
+            }
             say(&format!("Test auto: Performance Lab only (other GPU tools running: {})", conflicting_programs().join(", ")));
             return Conflicts::LabOnly;
         }
         loop {
             let found = conflicting_programs();
-            if found.is_empty() {
-                return Conflicts::Clear;
+            if !found.is_empty() {
+                say(&format!("Other GPU tuning or stress programs are running: {}", found.join(", ")));
             }
-            say(&format!("Other GPU tuning or stress programs are running: {}", found.join(", ")));
-            let content = format!(
-                "These programs are running:\n\n  - {}\n\nThey can change GPU clocks, fans or power limits on their own, \
-                 fight RunV100's settings, or skew the benchmark. Closing them first (also from the system tray, next to \
-                 the clock) gives the cleanest results.",
-                found.join("\n  - ")
-            );
             ASKING.store(true, Ordering::Relaxed); // the lab countdown waits for the answer
-            let answer = conflict_dialog(&content);
+            let answer = start_dialog(&found);
             ASKING.store(false, Ordering::Relaxed);
             match answer {
                 BTN_LAB => {
                     say("Performance Lab only, as chosen: the helper driver is not installed and the memory clock stays at stock.");
                     return Conflicts::LabOnly;
                 }
-                BTN_RETRY => dbg("conflicts: try again"),
-                BTN_ANYWAY => {
-                    say("Continuing with them running, as chosen.");
+                BTN_RETRY => dbg("start: try again"),
+                BTN_FULL if found.is_empty() => return Conflicts::Clear,
+                BTN_FULL => {
+                    say("Full run with them running, as chosen.");
                     return Conflicts::Anyway;
                 }
                 _ => {
-                    dbg("conflicts: cancel");
+                    dbg("start: cancel");
                     return Conflicts::Cancel;
                 }
             }
         }
     }
 
-    /// The "close other GPU tools" question, with a button per choice.
-    /// Falls back to a plain message box if the task dialog is unavailable.
-    fn conflict_dialog(content: &str) -> i32 {
-        let title = wide("RunV100: other GPU tools are running");
-        let main = wide("Other GPU tools are running");
-        let body = wide(content);
-        let labels = [
-            (BTN_LAB, wide("Run the Performance Lab only\nBenchmark and tune core clock and power. No helper driver, memory stays at stock.")),
-            (BTN_RETRY, wide("Try again\nAfter closing them.")),
-            (BTN_ANYWAY, wide("Run everything anyway\nNot recommended: they may fight RunV100's settings.")),
+    /// What to run: buttons for the lab only, the full run and (while other
+    /// GPU tools run) try again. A plain message box if the task dialog is
+    /// unavailable.
+    fn start_dialog(found: &[&str]) -> i32 {
+        let title = wide("RunV100");
+        let main = wide("What do you want to run?");
+        let content = if found.is_empty() {
+            String::from("The Performance Lab needs only NVIDIA's driver. The memory overclock also needs Windows test signing and RunV100's helper driver.")
+        } else {
+            format!(
+                "These GPU programs are running:\n  - {}\nThey can change clocks or power limits on their own and skew the results. \
+                 Closing them first (also from the system tray) gives the cleanest results.",
+                found.join("\n  - ")
+            )
+        };
+        let body = wide(&content);
+        let mut labels = vec![
+            (BTN_LAB, wide("Run the Performance Lab only\nBenchmark, then find the best settings (Efficiency: the most tokens per watt). \
+                             Core clock and power limit only; the memory stays at stock, no helper driver.")),
+            (BTN_FULL, wide(if found.is_empty() {
+                "Full run\nMemory overclock and the lab (needs test signing and the helper driver)."
+            } else {
+                "Full run anyway\nMemory overclock and the lab, with those programs running (not recommended)."
+            })),
         ];
+        if !found.is_empty() {
+            labels.insert(1, (BTN_RETRY, wide("Try again\nAfter closing them.")));
+        }
         let buttons: Vec<TASKDIALOG_BUTTON> =
             labels.iter().map(|(id, text)| TASKDIALOG_BUTTON { nButtonID: *id, pszButtonText: text.as_ptr() }).collect();
         let mut cfg: TASKDIALOGCONFIG = unsafe { std::mem::zeroed() };
@@ -537,7 +552,9 @@ mod win {
         cfg.dwFlags = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
         cfg.dwCommonButtons = TDCBF_CANCEL_BUTTON;
         cfg.pszWindowTitle = title.as_ptr();
-        cfg.Anonymous1.pszMainIcon = TD_WARNING_ICON;
+        if !found.is_empty() {
+            cfg.Anonymous1.pszMainIcon = TD_WARNING_ICON;
+        }
         cfg.pszMainInstruction = main.as_ptr();
         cfg.pszContent = body.as_ptr();
         cfg.cButtons = buttons.len() as u32;
@@ -550,12 +567,13 @@ mod win {
         }
         dbg(&format!("TaskDialogIndirect failed: {hr:#x}; using a message box"));
         let msg = format!(
-            "{content}\n\nYes: run the Performance Lab only (memory at stock)\nNo: try again after closing them\nCancel: stop, nothing is changed"
+            "{content}\n\nYes: run the Performance Lab only (memory at stock)\nNo: full run{}\nCancel: stop, nothing is changed",
+            if found.is_empty() { "" } else { " anyway" }
         );
-        let (text, title) = (wide(&msg), wide("RunV100: other GPU tools are running"));
-        match unsafe { MessageBoxW(hwnd(), text.as_ptr(), title.as_ptr(), MB_YESNOCANCEL | MB_ICONWARNING) } {
+        let (text, title) = (wide(&msg), wide("RunV100: what do you want to run?"));
+        match unsafe { MessageBoxW(hwnd(), text.as_ptr(), title.as_ptr(), MB_YESNOCANCEL | MB_ICONQUESTION) } {
             IDYES => BTN_LAB,
-            IDNO => BTN_RETRY,
+            IDNO => BTN_FULL,
             _ => 0,
         }
     }
@@ -579,8 +597,9 @@ mod win {
             step(S_SIGN, St::Skip, "lab only");
             lab(|l| {
                 if !l.started {
+                    l.profile = tune::Profile::Efficient;
                     l.countdown = -1;
-                    l.note = "Performance Lab only: the memory clock stays at stock. The benchmark and the optimizer \
+                    l.note = "Performance Lab only: the memory clock stays at stock. Efficiency (the most tokens per watt) is preselected. The benchmark and the optimizer \
                               tune the core clock and power limit. Choose at right, then Start."
                         .into();
                 }

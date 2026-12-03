@@ -44,14 +44,16 @@ One file. Copy `RunV100.exe` anywhere (for example your desktop) and
 double-click it **after each reboot**. It asks for Administrator rights
 (UAC), then:
 
-1. Checks for other GPU tuning or stress programs (MSI Afterburner and
-   RivaTuner, EVGA Precision, ASUS GPU Tweak, Gigabyte AORUS Engine, NVIDIA
-   Inspector, FurMark, OCCT, Kombustor, 3DMark and others). They can change
-   clocks, fans or power limits behind RunV100's back, so it asks you to
-   close them: **Run the Performance Lab only** (benchmark and tune the core
-   clock and power limit; no helper driver, no test signing check, memory at
-   stock), **Try Again** after closing, **Run everything anyway**, or
-   **Cancel** to stop without changing anything.
+1. Asks what to run. **Run the Performance Lab only** (the default) benchmarks
+   the card and finds the best core clock and power limit (Efficiency, the
+   most tokens per watt, is preselected). It needs only NVIDIA's driver: no
+   test signing, no helper driver, the memory stays at stock. **Full run** does
+   the memory overclock and the lab. If other GPU tuning or stress programs are
+   running (MSI Afterburner and RivaTuner, EVGA Precision, ASUS GPU Tweak,
+   Gigabyte AORUS Engine, NVIDIA Inspector, FurMark, OCCT, Kombustor, 3DMark
+   and others), it lists them, since they can change clocks, fans or power
+   limits behind RunV100's back, and adds **Try again** for after closing them.
+   **Cancel** stops without changing anything.
 2. **First time only:** if Windows test signing is off, it explains why it is
    needed and offers to turn it on. Reboot, then double-click it again.
    A "Test Mode" watermark appears on the desktop.
