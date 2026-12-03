@@ -36,6 +36,10 @@ const VIOLET: (u8, u8, u8) = (167, 128, 255);
 const PANEL: (u8, u8, u8) = (24, 27, 33);
 
 const COUNTDOWN_S: i32 = 10;
+/// The core clocks a saved setting may use: a V100 lists 135 MHz up to
+/// about 1530 MHz (the optimizer climbs from the lowest when stock runs hot).
+const CORE_MIN_MHZ: u32 = 100;
+const CORE_MAX_MHZ: u32 = 1600;
 const MIN_TEMP: u32 = 60;
 const MAX_TEMP: u32 = 87;
 const DEFAULT_MAX_TEMP: u32 = 83;
@@ -953,6 +957,7 @@ fn phase_name(p: tune::Phase) -> &'static str {
         tune::Phase::Memory => "Memory",
         tune::Phase::Core => "Core",
         tune::Phase::Power => "Power",
+        tune::Phase::Climb => "Climb",
         tune::Phase::Confirm => "Confirm",
         tune::Phase::Soak => "Soak",
     }
@@ -1106,6 +1111,7 @@ impl tune::Rig for WinRig<'_> {
             tune::Phase::Baseline => "measuring stock first".to_string(),
             tune::Phase::Memory => "trying a higher memory clock".to_string(),
             tune::Phase::Core => "trying a higher core clock".to_string(),
+            tune::Phase::Climb => format!("stock ran too hot: climbing from the minimums, {} MHz at {} W", s.core_mhz, s.power_w),
             tune::Phase::Power if self.profile.per_watt() => format!("trying a {} W power limit for more work per watt", s.power_w),
             tune::Phase::Power if s.power_w < self.power_default => format!("trying a {} W power limit to stay under the temperature limits", s.power_w),
             tune::Phase::Power => format!("trying a {} W power limit for more speed", s.power_w),
@@ -1318,6 +1324,7 @@ fn run_optimizer(g: &Gpus, opts: &Options, memory: bool) -> Result<Option<(tune:
         profile: opts.profile,
         ndivs: if memory { tune::Limits::ndiv_ladder(stock) } else { vec![stock] },
         cores: tune::core_ladder(&supported, core_default, depth.cores),
+        cores_low: tune::core_ladder_low(&supported, core_default, depth.cores),
         power_default_w: power_default,
         power_min_w: power_min,
         power_max_w: power_max,
@@ -1404,7 +1411,7 @@ fn run_optimizer(g: &Gpus, opts: &Options, memory: bool) -> Result<Option<(tune:
     match result {
         Err(base) if base.verdict == tune::Verdict::TooHot => Err(format!(
             "{TOO_HOT_AT_STOCK}: under sustained AI load this card goes over your limits even at stock \
-             and at lower power limits (GPU {} °C, HBM {} on the stock run; limits {} °C and {} °C). \
+             and at its lowest power limit and core clock (GPU {} °C, HBM {} on the stock run; limits {} °C and {} °C). \
              The HBM2 stacks are usually the hot part on a passive V100: more airflow over the card \
              is needed before any overclock",
             base.max_temp_c,
@@ -2290,8 +2297,8 @@ fn paint_lab(hdc: HDC, g: &Gdi, u: &Ui) {
             let mut y = OPT_Y - 4;
             if l.mode == LabMode::Optimize || l.phase.is_some() {
                 // phase pills
-                let phases = [tune::Phase::Baseline, tune::Phase::Memory, tune::Phase::Core, tune::Phase::Power, tune::Phase::Confirm, tune::Phase::Soak];
-                let pw = (RR - RX - 5 * 6) / 6;
+                let phases = [tune::Phase::Baseline, tune::Phase::Climb, tune::Phase::Memory, tune::Phase::Core, tune::Phase::Power, tune::Phase::Confirm, tune::Phase::Soak];
+                let pw = (RR - RX - 6 * (phases.len() as i32 - 1)) / phases.len() as i32;
                 let current = phases.iter().position(|p| Some(*p) == l.phase);
                 for (k, p) in phases.iter().enumerate() {
                     let x = RX + k as i32 * (pw + 6);
@@ -2741,7 +2748,7 @@ fn manual_demo() {
     (m.power_min, m.power_max, m.power_default, m.core_default) = (100, 250, 250, 1230);
     m.cores = vec![1230, 1290, 1380];
     m.fill = Some(("200".into(), "1290".into()));
-    m.note = "100–250 W · stock 250 W, 1230 MHz".into();
+    m.note = "100–250 W, 135–1530 MHz · stock 250 W, 1230 MHz".into();
 }
 
 /// Reads the card's limits and what is set now (or saved) into the boxes.
@@ -2766,6 +2773,11 @@ fn manual_load() -> Result<(), String> {
         // what the card runs at now; the saved value when the card cannot say
         let power_box = if cur > 0 { cur } else if power > 0 { power } else { def };
         let core_box = nvml.core_now(h).unwrap_or(if core > 0 { core } else { core_def });
+        let listed = cores.iter().copied().filter(|c| (CORE_MIN_MHZ..=CORE_MAX_MHZ).contains(c));
+        let core_range = match (listed.clone().min(), listed.max()) {
+            (Some(a), Some(b)) => format!(", {a}–{b} MHz"),
+            _ => String::new(),
+        };
         {
             let mut m = manual();
             m.ready = true;
@@ -2773,7 +2785,7 @@ fn manual_load() -> Result<(), String> {
             m.cores = cores;
             m.fill = Some((power_box.to_string(), if core_box > 0 { core_box.to_string() } else { String::new() }));
             if !m.failed && !m.note.starts_with("Saved") {
-                m.note = format!("{lo}–{hi} W · stock {def} W, {core_def} MHz");
+                m.note = format!("{lo}–{hi} W{core_range} · stock {def} W, {core_def} MHz");
             }
         }
     }
@@ -2916,8 +2928,8 @@ fn manual_values(power: &str, core: &str, m: &Manual) -> Result<(u32, u32, Optio
     if typed != 0 {
         // NVIDIA accepts only the clocks the card lists: the nearest one
         let near = m.cores.iter().copied().min_by_key(|c| c.abs_diff(typed)).ok_or("the card did not list its core clocks")?;
-        if !(500..=1600).contains(&near) {
-            return Err(format!("{near} MHz is outside 500–1600 MHz"));
+        if !(CORE_MIN_MHZ..=CORE_MAX_MHZ).contains(&near) {
+            return Err(format!("{near} MHz is outside {CORE_MIN_MHZ}–{CORE_MAX_MHZ} MHz"));
         }
         if near != typed {
             snapped = Some(near);

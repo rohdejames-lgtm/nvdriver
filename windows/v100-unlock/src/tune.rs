@@ -3,11 +3,14 @@
 //! The search never starts high: it measures stock first, then walks up one
 //! knob at a time, keeping a step only if it passed every check.
 //!
-//! 0. Cooling: if stock itself runs over the temperature limit (common with
-//!    air coolers on a passive card), the power limit steps down until the
-//!    card stays under it, and the search starts from there instead of
-//!    giving up. The steps start just under the power the card actually
-//!    drew, not under the limit it never reached.
+//! 0. Start at stock or at the minimums: if stock itself runs over the
+//!    temperature limit (common with air coolers on a passive card), the
+//!    search starts from the lowest power limit and the lowest core clock
+//!    instead, then climbs: the core clock up its ladder at that power
+//!    while it holds, then the power limit up in 25 W steps while each
+//!    step is faster. The highest setting that holds is where the rest of
+//!    the search starts. Only a card too hot even at the minimums is not
+//!    tuned.
 //! 1. Memory: HBM2 NDIV up the ladder (65, 69, 72, 75, 78, 80, 82) at stock
 //!    core clock. At the first failure the gap to the last good step is
 //!    walked one NDIV (13.5 MHz) at a time to find the exact edge. If the
@@ -96,6 +99,9 @@ pub enum Phase {
     Memory,
     Core,
     Power,
+    /// Stock ran too hot: climbing from the lowest power limit and core
+    /// clock.
+    Climb,
     /// A top candidate measured again, so the pick is not decided by one
     /// lucky (or unlucky) run.
     Confirm,
@@ -181,6 +187,9 @@ pub struct Limits {
     pub ndivs: Vec<u8>,
     /// Core clocks, ascending, starting at the default application clock.
     pub cores: Vec<u32>,
+    /// Core clocks under the default, ascending, starting at the lowest:
+    /// where the climb starts when stock runs too hot.
+    pub cores_low: Vec<u32>,
     pub power_default_w: u32,
     pub power_min_w: u32,
     pub power_max_w: u32,
@@ -405,34 +414,51 @@ pub fn optimize(
     let base = run(rig, limits.stock(), Phase::Baseline, &mut trials, None);
     let stop = |best: Trial, trials: Vec<Trial>| Ok(Outcome { baseline: base, best, trials, stopped: true });
 
-    // 0. cooling: too hot at stock -> less power until it fits
+    // 0. too hot at stock: start from the minimums instead (the lowest
+    // power limit and the lowest core clock) and climb, keeping each step
+    // that holds
+    let mut climb_hot_core = None;
     let start = match base.verdict {
         Verdict::Pass => base,
         Verdict::TooHot => {
-            let mut found = None;
-            // A limit above what the card draws changes nothing: start one
-            // step under the power it actually used. (On a V100 PCIe the
-            // memory-heavy load draws about 150 W of its 250 W limit, and it
-            // is the HBM2 that runs hot.)
-            let drawn = (base.avg_power_w.max(0.0) as u32 / POWER_STEP_W + 1) * POWER_STEP_W;
-            let mut power = base.setting.power_w.min(drawn);
-            while power >= limits.power_min_w + POWER_STEP_W {
-                power -= POWER_STEP_W;
-                let t = run(rig, Setting { power_w: power, ..base.setting }, Phase::Power, &mut trials, Some(&base));
+            let mut ladder = limits.cores_low.clone();
+            ladder.push(limits.cores[0]);
+            let floor = Setting { core_mhz: ladder[0], power_w: limits.power_min_w, ..base.setting };
+            let first = run(rig, floor, Phase::Climb, &mut trials, Some(&base));
+            match first.verdict {
+                Verdict::Pass => {}
+                Verdict::Stopped => return stop(base, trials),
+                Verdict::TooHot => return Err(base),
+                _ => return Err(first),
+            }
+            let better_climb = |t: &Trial, than: &Trial| limits.score(t, &base) > limits.score(than, &base) + NOISE;
+            // core up at the lowest power: the highest clock that holds
+            let mut held = first;
+            for &core in &ladder[1..] {
+                let t = run(rig, Setting { core_mhz: core, ..held.setting }, Phase::Climb, &mut trials, Some(&base));
                 match t.verdict {
-                    Verdict::Pass => {
-                        found = Some(t);
+                    Verdict::Pass => held = t,
+                    Verdict::Stopped => return stop(held, trials),
+                    Verdict::TooHot => {
+                        climb_hot_core = Some(core);
                         break;
                     }
-                    Verdict::TooHot => {}
-                    Verdict::Stopped => return stop(base, trials),
                     _ => break,
                 }
             }
-            match found {
-                Some(t) => t,
-                None => return Err(base),
+            // then power up while the limit holds the clock back: a step
+            // that is no faster means the limit no longer binds
+            let mut power = held.setting.power_w;
+            while power + POWER_STEP_W <= base.setting.power_w {
+                power += POWER_STEP_W;
+                let t = run(rig, Setting { power_w: power, ..held.setting }, Phase::Climb, &mut trials, Some(&base));
+                match t.verdict {
+                    Verdict::Pass if better_climb(&t, &held) => held = t,
+                    Verdict::Stopped => return stop(held, trials),
+                    _ => break,
+                }
             }
+            held
         }
         _ => return Err(base),
     };
@@ -493,7 +519,7 @@ pub fn optimize(
 
     // 2. core
     let mut too_hot_at = None;
-    for &core in limits.cores.iter().filter(|&&c| c > memory.core_mhz) {
+    for &core in limits.cores.iter().filter(|&&c| c > memory.core_mhz && climb_hot_core.is_none_or(|h| c < h)) {
         let t = run(rig, Setting { core_mhz: core, ..memory }, Phase::Core, &mut trials, Some(&reference));
         match t.verdict {
             Verdict::Pass => {
@@ -717,7 +743,7 @@ pub fn pick(passed: &[Trial], score: impl Fn(&Trial) -> f64) -> Option<Trial> {
 /// One notch down: core clock first, then memory, then power: a raised
 /// limit back to default, a default or lowered one one step lower (less heat).
 pub fn step_down(s: Setting, limits: &Limits) -> Setting {
-    if let Some(&core) = limits.cores.iter().rev().find(|&&c| c < s.core_mhz) {
+    if let Some(&core) = limits.cores.iter().chain(&limits.cores_low).filter(|&&c| c < s.core_mhz).max() {
         return Setting { core_mhz: core, ..s };
     }
     if let Some(&ndiv) = limits.ndivs.iter().rev().find(|&&n| n < s.ndiv) {
@@ -746,6 +772,26 @@ pub fn core_ladder(supported: &[u32], default_mhz: u32, count: usize) -> Vec<u32
             .iter()
             .min_by_key(|&&c| (c as f64 - target).abs() as u64)
             .expect("not empty");
+        if !ladder.contains(&pick) {
+            ladder.push(pick);
+        }
+    }
+    ladder.sort_unstable();
+    ladder
+}
+
+/// Up to `count` core clocks from `supported` under `default_mhz`: the
+/// lowest and evenly spaced ones up to the default (not included), ascending.
+pub fn core_ladder_low(supported: &[u32], default_mhz: u32, count: usize) -> Vec<u32> {
+    let mut below: Vec<u32> = supported.iter().copied().filter(|&c| c > 0 && c < default_mhz).collect();
+    below.sort_unstable();
+    below.dedup();
+    let Some(&low) = below.first() else { return Vec::new() };
+    let want = count.max(1).min(below.len());
+    let mut ladder = Vec::new();
+    for i in 0..want {
+        let target = low as f64 + (default_mhz - low) as f64 * i as f64 / want as f64;
+        let pick = *below.iter().min_by_key(|&&c| (c as f64 - target).abs() as u64).expect("not empty");
         if !ladder.contains(&pick) {
             ladder.push(pick);
         }
@@ -858,6 +904,7 @@ mod tests {
             profile: Profile::Balanced,
             ndivs: Limits::NDIV_LADDER.to_vec(),
             cores: vec![1230, 1290, 1335, 1380],
+            cores_low: Vec::new(),
             power_default_w: 250,
             power_min_w: 100,
             power_max_w: 250,
@@ -946,45 +993,86 @@ mod tests {
     }
 
     #[test]
-    fn a_card_too_hot_at_stock_lowers_power_until_it_fits() {
+    fn a_card_too_hot_at_stock_climbs_from_the_minimum_power() {
         let mut rig = Fake::new();
-        rig.max_temp = 50; // 150 W is the first that stays under
+        rig.max_temp = 50; // 150 W is the highest that stays under
         let out = search(&mut rig);
-        assert_eq!(rig.log[1], (Setting { power_w: 225, ..limits().stock() }, Phase::Power));
+        let climb: Vec<u32> = rig.log.iter().filter(|(_, p)| *p == Phase::Climb).map(|(s, _)| s.power_w).collect();
+        assert_eq!(climb, vec![100, 125, 150, 175], "up from the minimum one step at a time, to the first too hot");
         assert!(out.best.setting.power_w <= 150);
         assert!(out.best.max_temp_c <= 50);
         assert_eq!(out.best.verdict, Verdict::Pass);
         assert_eq!(out.baseline.setting, limits().stock(), "scores stay relative to stock's own speed");
-        let cooled = rig.log.iter().position(|(s, p)| *p == Phase::Power && s.power_w == 150).unwrap();
-        assert!(rig.log[cooled + 1..].iter().all(|(s, _)| s.power_w <= 150), "never back to the hot power limit");
+        let hot = rig.log.iter().position(|(s, p)| *p == Phase::Climb && s.power_w == 175).unwrap();
+        assert!(rig.log[hot + 1..].iter().all(|(s, _)| s.power_w <= 150), "never back to a power limit that ran too hot");
+    }
+
+    /// Clocks follow the core clock, capped by the power limit; too hot
+    /// over 900 MHz.
+    struct Low(Vec<(Setting, Phase)>);
+    impl Rig for Low {
+        fn trial(&mut self, s: Setting, phase: Phase) -> Trial {
+            self.0.push((s, phase));
+            let core = (s.core_mhz as f64).min(s.power_w as f64 / 0.1);
+            Trial {
+                setting: s,
+                verdict: if core > 900.0 { Verdict::TooHot } else { Verdict::Pass },
+                bandwidth_gbs: core,
+                tensor_tflops: core / 10.0,
+                max_temp_c: 70,
+                max_mem_temp_c: 80,
+                settle_temp_c: 0,
+                settle_mem_temp_c: 0,
+                avg_power_w: core * 0.1,
+                avg_core_mhz: core,
+            }
+        }
     }
 
     #[test]
-    fn cooling_starts_under_the_power_the_card_actually_draws() {
-        struct Draws150(Vec<Setting>);
-        impl Rig for Draws150 {
-            fn trial(&mut self, s: Setting, _: Phase) -> Trial {
-                self.0.push(s);
-                let power = (s.power_w as f64).min(151.4);
-                Trial {
-                    setting: s,
-                    verdict: if power > 130.0 { Verdict::TooHot } else { Verdict::Pass },
-                    bandwidth_gbs: 870.0,
-                    tensor_tflops: 105.0 * power / 151.4,
-                    max_temp_c: 70,
-                    max_mem_temp_c: 83,
-                    settle_temp_c: 0,
-                    settle_mem_temp_c: 0,
-                    avg_power_w: power,
-                    avg_core_mhz: 1380.0,
-                }
-            }
-        }
-        let mut rig = Draws150(Vec::new());
-        let lim = Limits { ndivs: vec![65], cores: vec![1230], ..limits() };
+    fn the_climb_raises_the_core_clock_then_the_power() {
+        let mut rig = Low(Vec::new());
+        let lim = Limits { ndivs: vec![65], cores: vec![1230, 1380], cores_low: vec![135, 400, 700, 1000], ..limits() };
         let out = optimize(&mut rig, &lim, &mut |_, _, _| {}).unwrap();
-        assert_eq!(rig.0[1].power_w, 150, "first step is under the 151 W drawn, not 225 W");
-        assert_eq!(out.best.setting.power_w, 125);
+        let climb: Vec<(u32, u32)> =
+            rig.0.iter().filter(|(_, p)| *p == Phase::Climb).map(|(s, _)| (s.core_mhz, s.power_w)).collect();
+        // 1000 MHz runs too hot; 125 W adds nothing at 700 MHz
+        assert_eq!(climb, vec![(135, 100), (400, 100), (700, 100), (1000, 100), (700, 125)]);
+        assert_eq!(out.best.setting, Setting { ndiv: 65, core_mhz: 700, power_w: 100 });
+        assert!(!rig.0.iter().any(|(s, p)| *p == Phase::Core && s.core_mhz >= 1000), "no clock already too hot is tried again");
+        assert_eq!(rig.0.last().unwrap().1, Phase::Soak);
+    }
+
+    #[test]
+    fn the_climb_raises_the_power_while_the_limit_holds_the_clock_back() {
+        let mut rig = Low(Vec::new());
+        // clocks are capped at 10 MHz per W, too hot over 900 MHz
+        let lim = Limits { ndivs: vec![65], cores: vec![1230], cores_low: vec![135, 600], power_min_w: 50, ..limits() };
+        let out = optimize(&mut rig, &lim, &mut |_, _, _| {}).unwrap();
+        let climb: Vec<(u32, u32)> =
+            rig.0.iter().filter(|(_, p)| *p == Phase::Climb).map(|(s, _)| (s.core_mhz, s.power_w)).collect();
+        // 50 W caps everything at 500 MHz; 75 W runs 750; 100 W runs 1000, too hot
+        assert_eq!(climb, vec![(135, 50), (600, 50), (1230, 50), (1230, 75), (1230, 100)]);
+        assert_eq!(out.best.setting, Setting { ndiv: 65, core_mhz: 1230, power_w: 75 });
+        assert!(rig.0.iter().skip_while(|(_, p)| *p != Phase::Climb).all(|(s, _)| s.power_w <= 100));
+    }
+
+    #[test]
+    fn a_failed_soak_after_the_climb_steps_down_the_low_ladder() {
+        let lim = Limits { cores_low: vec![135, 400, 700], ..limits() };
+        assert_eq!(step_down(Setting { ndiv: 65, core_mhz: 700, power_w: 125 }, &lim).core_mhz, 400);
+        assert_eq!(step_down(Setting { ndiv: 65, core_mhz: 1290, power_w: 250 }, &lim).core_mhz, 1230);
+        assert_eq!(step_down(Setting { ndiv: 65, core_mhz: 1230, power_w: 250 }, &lim).core_mhz, 700);
+    }
+
+    #[test]
+    fn the_low_ladder_spreads_from_the_lowest_clock_to_the_default() {
+        let supported: Vec<u32> = (135..=1380).step_by(7).collect();
+        let l = core_ladder_low(&supported, 1230, 4);
+        assert_eq!(l[0], 135);
+        assert_eq!(l.len(), 4);
+        assert!(l.windows(2).all(|w| w[0] < w[1]) && *l.last().unwrap() < 1230);
+        assert!(core_ladder_low(&[1230, 1380], 1230, 4).is_empty());
     }
 
     #[test]

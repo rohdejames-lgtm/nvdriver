@@ -1111,14 +1111,14 @@ mod win {
                     .map_err(|_| format!("{}: '{line}' is not a number", path.display()))?;
                 match key.trim() {
                     "ndiv" if (60..=82).contains(&value) => cfg.ndiv = value,
-                    "core_mhz" if value == 0 || (500..=1600).contains(&value) => cfg.core_mhz = value,
+                    "core_mhz" if value == 0 || (CORE_MIN_MHZ..=CORE_MAX_MHZ).contains(&value) => cfg.core_mhz = value,
                     "power_w" if value == 0 || (100..=400).contains(&value) => cfg.power_w = value,
                     "max_temp" if (MIN_TEMP..=MAX_TEMP).contains(&value) => cfg.max_temp = value,
                     "max_mem_temp" if (MIN_TEMP..=MAX_MEM_TEMP).contains(&value) => cfg.max_mem_temp = value,
                     "depth" if (1..=10).contains(&value) => cfg.depth = value as u8,
                     "depth" => return Err(format!("{}: depth must be 1..10", path.display())),
                     "ndiv" => return Err(format!("{}: ndiv must be 60..82", path.display())),
-                    "core_mhz" => return Err(format!("{}: core_mhz must be 0 or 500..1600", path.display())),
+                    "core_mhz" => return Err(format!("{}: core_mhz must be 0 or {CORE_MIN_MHZ}..{CORE_MAX_MHZ}", path.display())),
                     "power_w" => return Err(format!("{}: power_w must be 0 or 100..400", path.display())),
                     "max_temp" => return Err(format!("{}: max_temp must be {MIN_TEMP}..{MAX_TEMP}", path.display())),
                     "max_mem_temp" => {

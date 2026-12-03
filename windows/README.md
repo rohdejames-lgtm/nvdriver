@@ -164,8 +164,12 @@ driver.
      depth 10), stepping down until a soak passes.
 
   A card that runs over the limit even at stock does not stop the search:
-  the power limit steps down until it fits, and the search starts from
-  there.
+  it starts again from the minimums (the lowest power limit and the lowest
+  core clock the card lists, 100 W and 135 MHz on a V100 PCIe) and climbs,
+  first the core clock up its ladder at that power while it stays under
+  the limits, then the power limit up in 25 W steps while each step is
+  faster. The highest setting that holds is where the rest of the search
+  starts. Only a card too hot even at the minimums is left at stock.
 
   Each trial (15 s at depth 1, 25 s at the default 3, 3 minutes at depth 10) runs an AI-shaped load in
   rounds. It writes a fresh pattern over 80% of the card's memory, reads it
