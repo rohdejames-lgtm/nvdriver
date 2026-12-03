@@ -807,8 +807,7 @@ mod win {
                         } else {
                             lab(|l| l.title = "Done: keep the new settings or go back to stock?".into());
                             ask(&format!(
-                                "{changes}\nKeep the new settings?\n\nYes: keep them{}.\nNo: go back to stock.",
-                                if no_helper() && !LAB_ONLY.load(Ordering::Relaxed) { " until the next reboot" } else { " (saved to RunV100.cfg)" }
+                                "{changes}\nKeep the new settings?\n\nYes: keep them (saved to RunV100.cfg).\nNo: go back to stock."
                             ))
                         };
                         if !keep {
@@ -842,28 +841,21 @@ mod win {
                                     "Apply these settings automatically at every startup?\n\n\
                                      No test is run then: the saved power limit ({}) and core clock ({}) are set a minute or two after Windows starts.{}\n\
                                      The startup task is set up only if this run's final checks pass.\n\n\
-                                     Yes: at every startup.\nNo: {}.",
+                                     Yes: at every startup.\nNo: saved to RunV100.cfg, applied now and when you run RunV100.",
                                     if cfg.power_w > 0 { format!("{} W", cfg.power_w) } else { "stock".into() },
                                     if cfg.core_mhz > 0 { format!("{} MHz", cfg.core_mhz) } else { "stock".into() },
-                                    if s.ndiv != stock.ndiv { " The memory clock is applied by RunV100 itself, not at startup." } else { "" },
-                                    if no_helper() && !LAB_ONLY.load(Ordering::Relaxed) { "only until the next reboot" } else { "saved to RunV100.cfg, applied now and when you run RunV100" }
+                                    if s.ndiv != stock.ndiv { " The memory clock is applied by RunV100 itself, not at startup." } else { "" }
                                 ));
-                            if no_helper() && !LAB_ONLY.load(Ordering::Relaxed) && !every_start {
-                                // found with the memory at stock: a later full run (with
-                                // test signing) searches again with the memory included
-                                say("Applied for this session only (until reboot); RunV100.cfg is unchanged.");
-                            } else {
-                                let mut file = cfg.clone();
-                                if no_helper() {
-                                    // the memory was not tuned: keep the saved memory target
-                                    if let Ok(old) = Config::load() {
-                                        file.ndiv = old.ndiv;
-                                    }
+                            let mut file = cfg.clone();
+                            if no_helper() {
+                                // the memory was not tuned: keep the saved memory target
+                                if let Ok(old) = Config::load() {
+                                    file.ndiv = old.ndiv;
                                 }
-                                match file.save() {
-                                    Ok(path) => say(&format!("Saved to {path} (the old file is RunV100.cfg.bak)")),
-                                    Err(e) => say(&format!("Could not save RunV100.cfg ({e}); using the result for this run only")),
-                                }
+                            }
+                            match file.save() {
+                                Ok(path) => say(&format!("Saved to {path} (the old file is RunV100.cfg.bak)")),
+                                Err(e) => say(&format!("Could not save RunV100.cfg ({e}); using the result for this run only")),
                             }
                             *PENDING_AUTOSTART.lock().unwrap_or_else(|e| e.into_inner()) =
                                 Some(if every_start { Some(cfg.text(" (applied at every startup by RunV100 --apply-saved)")) } else { None });
