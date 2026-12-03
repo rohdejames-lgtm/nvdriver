@@ -2977,14 +2977,14 @@ fn manual_save(power: &str, core: &str) -> Result<String, String> {
     let when = match &startup {
         Ok(t) => {
             say(&format!("Startup: {t}"));
-            if watts > 0 || mhz > 0 { "now and at every startup" } else { "stock; nothing is applied at startup" }
+            if watts > 0 || mhz > 0 { "now and at every startup" } else { "nothing is applied at startup" }
         }
         Err(e) => {
             say(&format!("Startup task not changed: {e}"));
             "now; the startup task could not be set (see the log)"
         }
     };
-    let note = format!("Saved: {}, core {} · {when}", shown(watts, "W"), shown(mhz, "MHz"));
+    let note = format!("Saved: {} · {when}", knobs_text(watts, mhz));
     if startup.is_ok() {
         if let Some(why) = tripped() {
             return Ok(format!("{note}. The startup task skips while the watchdog trip flag is set ({why})."));
