@@ -1797,7 +1797,7 @@ mod win {
     const STEPS_Y: i32 = 144;
     const ROW_H: i32 = 26;
     const BANNER_Y: i32 = STEPS_Y + ROW_H * STEP_COUNT as i32 + 8;
-    const BANNER_H: i32 = 84;
+    const BANNER_H: i32 = 104;
     const PROGRESS_Y: i32 = BANNER_Y + BANNER_H + 12;
     const LOG_Y: i32 = PROGRESS_Y + 18;
     const BUTTON_Y: i32 = CH - 48;
@@ -1828,6 +1828,8 @@ mod win {
         mono: usize,
         small: usize,
         tiny: usize,
+        /// 13 px body text, for a banner that does not fit at 15 px.
+        fine: usize,
         header: usize,
         header_w: i32,
         header_h: i32,
@@ -1886,6 +1888,7 @@ mod win {
             mono: font(13, 400, "Consolas", dpi),
             small: font(12, 700, "Segoe UI", dpi),
             tiny: font(12, 400, "Segoe UI", dpi),
+            fine: font(13, 400, "Segoe UI", dpi),
             header,
             header_w,
             header_h,
@@ -2255,6 +2258,20 @@ mod win {
         }
     }
 
+    /// Height of word-wrapped text in the width of `r`, with this font.
+    fn text_height(hdc: HDC, s_: &str, r: RECT, font: usize) -> i32 {
+        if s_.is_empty() {
+            return 0;
+        }
+        let mut w: Vec<u16> = OsStr::new(s_).encode_wide().collect();
+        let mut calc = RECT { bottom: r.top, ..r };
+        unsafe {
+            SelectObject(hdc, font as HGDIOBJ);
+            DrawTextW(hdc, w.as_mut_ptr(), w.len() as i32, &mut calc, DT_LEFT | DT_WORDBREAK | DT_CALCRECT);
+        }
+        calc.bottom - calc.top
+    }
+
     fn rect(l: i32, t: i32, r: i32, b: i32) -> RECT {
         RECT { left: s(l), top: s(t), right: s(r), bottom: s(b) }
     }
@@ -2324,8 +2341,13 @@ mod win {
             rounded(hdc, rect(20, BANNER_Y, LW - 20, BANNER_Y + BANNER_H), s(14), rgb(bg), rgb(border));
             fill(hdc, rect(20, BANNER_Y + 10, 24, BANNER_Y + BANNER_H - 10), rgb(border));
             text(hdc, &u.banner_title, rect(38, BANNER_Y + 10, 130, BANNER_Y + 50), g.title, rgb(border), DT_SINGLELINE | DT_LEFT);
-            text(hdc, &u.banner_text, rect(132, BANNER_Y + 8, LW - 32, BANNER_Y + BANNER_H - 4), g.body, rgb(fg),
-                DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+            // the largest font at which the whole text fits the box
+            let area = rect(132, BANNER_Y + 8, LW - 32, BANNER_Y + BANNER_H - 6);
+            let font = [g.body, g.fine, g.tiny]
+                .into_iter()
+                .find(|&f| text_height(hdc, &u.banner_text, area, f) <= area.bottom - area.top)
+                .unwrap_or(g.tiny);
+            text(hdc, &u.banner_text, area, font, rgb(fg), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
         }
 
         // progress bar
@@ -2479,6 +2501,15 @@ mod win {
                     Press \"Copy debug log\" and paste it to get help."
                     .into();
                 u.progress = 86;
+            }
+            "pass-long" => {
+                // the longest banner: a memory-at-stock lab run
+                u.banner = BannerKind::Pass;
+                u.banner_title = "PASS".into();
+                u.banner_text = "Memory at stock (test signing is off). ECC clean.\nMemory 812 -> 412 GB/s (-49%), tensor -64% -> AI score 43.\n\
+                                 The memory overclock needs test signing; it was left off.\n\
+                                 Core clock and power last until reboot. Safe to close this window."
+                    .into();
             }
             "active" => {
                 u.subtitle = "Overclock active".into();
