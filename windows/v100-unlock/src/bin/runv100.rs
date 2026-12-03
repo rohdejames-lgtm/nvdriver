@@ -481,7 +481,7 @@ mod win {
     /// Warns about other GPU tuning programs until they are closed, or the
     /// user chooses to run the lab only, or everything anyway.
     fn check_conflicts() -> Conflicts {
-        if test_auto_on() {
+        if test_auto_on() && test_auto("path").as_deref() != Some("normal") {
             say(&format!("Test auto: Performance Lab only (other GPU tools running: {})", conflicting_programs().join(", ")));
             return Conflicts::LabOnly;
         }
@@ -695,7 +695,7 @@ mod win {
         let mut baseline = Vec::new();
         for id in &gpus {
             match read_ecc(id) {
-                Some(e) if e.uncorrected > 0 || (e.pending && !LAB_ONLY.load(Ordering::Relaxed)) => {
+                Some(e) if e.uncorrected > 0 || (e.pending && !no_helper()) => {
                     lab_off("Nothing was run.");
                     return Err((S_ECC, format!(
                         "{id}: uncorrected ECC errors or a pending page retirement already this boot. Reboot, then try a lower ndiv."
@@ -705,7 +705,7 @@ mod win {
                     say(&format!("{id}: ECC this boot: {} corrected, 0 uncorrected", e.corrected));
                     if e.pending {
                         say(&format!("{id}: a page retirement from corrected errors is pending (it completes at the next reboot). \
-                                      The lab keeps the memory at stock, so it continues; only new errors count."));
+                                      The memory stays at stock this run, so the lab continues; only new errors count."));
                     }
                     baseline.push((id.clone(), e));
                 }
@@ -723,6 +723,16 @@ mod win {
         // -- start options (the countdown has usually run out by now)
         if !ui().lab.started {
             step(S_BENCH1, St::Busy, "choose at right, then Start");
+        }
+        if let Some(depth) = test_auto("depth").and_then(|d| d.parse::<u8>().ok()) {
+            lab(|l| {
+                if !l.started {
+                    l.depth = depth.clamp(1, 10);
+                    l.bench = true;
+                    l.optimize = true;
+                    l.started = true;
+                }
+            });
         }
         let opts = wait_for_start();
         let mut cfg = cfg.clone();
