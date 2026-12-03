@@ -215,6 +215,19 @@ mod win {
     /// Why the memory overclock was left off this run, for the last banner.
     static REBOOT_NOTE: Mutex<Option<String>> = Mutex::new(None);
 
+    /// Unattended test of the lab-only path (no clicks): RUNV100_TEST_AUTO set to
+    /// e.g. "depth=1,keep=yes,startup=no" picks "Performance Lab only", presses
+    /// Start at that depth and answers the keep / every-startup questions.
+    /// Every other question is answered No. Not for normal use.
+    fn test_auto(key: &str) -> Option<String> {
+        let v = std::env::var("RUNV100_TEST_AUTO").ok()?;
+        v.split(',').find_map(|kv| kv.split_once('=').filter(|(k, _)| k.trim() == key).map(|(_, v)| v.trim().to_string()))
+    }
+
+    fn test_auto_on() -> bool {
+        std::env::var_os("RUNV100_TEST_AUTO").is_some()
+    }
+
     fn no_helper() -> bool {
         NO_HELPER.load(Ordering::Relaxed)
     }
@@ -325,6 +338,18 @@ mod win {
 
     fn ask(question: &str) -> bool {
         dbg(&format!("ask: {question}"));
+        if test_auto_on() {
+            let key = if question.contains("Keep the new settings?") {
+                "keep"
+            } else if question.starts_with("Apply these settings automatically at every startup?") {
+                "startup"
+            } else {
+                ""
+            };
+            let yes = !key.is_empty() && test_auto(key).as_deref() == Some("yes");
+            dbg(&format!("answer (test auto): {}", if yes { "yes" } else { "no" }));
+            return yes;
+        }
         let (text, title) = (wide(question), wide("RunV100"));
         ASKING.store(true, Ordering::Relaxed); // the lab countdown waits for the answer
         let answer = unsafe { MessageBoxW(hwnd(), text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONQUESTION) };
@@ -456,6 +481,10 @@ mod win {
     /// Warns about other GPU tuning programs until they are closed, or the
     /// user chooses to run the lab only, or everything anyway.
     fn check_conflicts() -> Conflicts {
+        if test_auto_on() {
+            say(&format!("Test auto: Performance Lab only (other GPU tools running: {})", conflicting_programs().join(", ")));
+            return Conflicts::LabOnly;
+        }
         loop {
             let found = conflicting_programs();
             if found.is_empty() {
@@ -556,6 +585,14 @@ mod win {
                         .into();
                 }
             });
+            if let Some(depth) = test_auto("depth").and_then(|d| d.parse::<u8>().ok()) {
+                lab(|l| {
+                    l.depth = depth.clamp(1, 10);
+                    l.bench = true;
+                    l.optimize = true;
+                    l.started = true;
+                });
+            }
             update(|u| {
                 u.subtitle = "Performance Lab only: memory at stock".into();
                 u.steps[S_CLOCK].0 = "Core clock and power (memory at stock)".into();
@@ -658,7 +695,7 @@ mod win {
         let mut baseline = Vec::new();
         for id in &gpus {
             match read_ecc(id) {
-                Some(e) if e.uncorrected > 0 || e.pending => {
+                Some(e) if e.uncorrected > 0 || (e.pending && !LAB_ONLY.load(Ordering::Relaxed)) => {
                     lab_off("Nothing was run.");
                     return Err((S_ECC, format!(
                         "{id}: uncorrected ECC errors or a pending page retirement already this boot. Reboot, then try a lower ndiv."
@@ -666,6 +703,10 @@ mod win {
                 }
                 Some(e) => {
                     say(&format!("{id}: ECC this boot: {} corrected, 0 uncorrected", e.corrected));
+                    if e.pending {
+                        say(&format!("{id}: a page retirement from corrected errors is pending (it completes at the next reboot). \
+                                      The lab keeps the memory at stock, so it continues; only new errors count."));
+                    }
                     baseline.push((id.clone(), e));
                 }
                 None => {
@@ -738,7 +779,7 @@ mod win {
                             lab(|l| l.title = "Done: keep the new settings or go back to stock?".into());
                             ask(&format!(
                                 "{changes}\nKeep the new settings?\n\nYes: keep them{}.\nNo: go back to stock.",
-                                if no_helper() { " until the next reboot" } else { " (saved to RunV100.cfg)" }
+                                if no_helper() && !LAB_ONLY.load(Ordering::Relaxed) { " until the next reboot" } else { " (saved to RunV100.cfg)" }
                             ))
                         };
                         if !keep {
@@ -776,9 +817,9 @@ mod win {
                                     if cfg.power_w > 0 { format!("{} W", cfg.power_w) } else { "stock".into() },
                                     if cfg.core_mhz > 0 { format!("{} MHz", cfg.core_mhz) } else { "stock".into() },
                                     if s.ndiv != stock.ndiv { " The memory clock is applied by RunV100 itself, not at startup." } else { "" },
-                                    if no_helper() { "only until the next reboot" } else { "saved, applied when you run RunV100" }
+                                    if no_helper() && !LAB_ONLY.load(Ordering::Relaxed) { "only until the next reboot" } else { "saved to RunV100.cfg, applied now and when you run RunV100" }
                                 ));
-                            if no_helper() && !every_start {
+                            if no_helper() && !LAB_ONLY.load(Ordering::Relaxed) && !every_start {
                                 // found with the memory at stock: a later full run (with
                                 // test signing) searches again with the memory included
                                 say("Applied for this session only (until reboot); RunV100.cfg is unchanged.");
