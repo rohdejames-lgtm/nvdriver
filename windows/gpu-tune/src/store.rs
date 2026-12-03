@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::model::{Goal, Settings, Workload};
+use crate::model::{Goal, Settings, Volt, Workload};
 
 pub fn data_dir() -> PathBuf {
     let base = std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
@@ -45,10 +45,10 @@ impl Run {
     pub fn to_text(&self) -> String {
         let s = &self.settings;
         format!(
-            "when={}\ngpu={}\nbus_id={}\nuuid={}\ngoal={}\nworkload={}\ndepth={}\npower_w={}\ncore_offset={}\nmem_offset={}\nclock_cap_mhz={}\n\
+            "when={}\ngpu={}\nbus_id={}\nuuid={}\ngoal={}\nworkload={}\ndepth={}\npower_w={}\ncore_offset={}\nmem_offset={}\nclock_cap_mhz={}\nvolt_core_mv={}\nvolt_msvdd_mv={}\nvolt_xbar_mhz={}\nvolt_boost_pct={}\n\
              speed_gain={}\nefficiency_gain={}\nbase_bandwidth={}\nbase_tensor={}\nbase_power={}\nfinal_bandwidth={}\nfinal_tensor={}\nfinal_power={}\nfinished={}\nnotes={}\n",
             self.when, one_line(&self.gpu), self.bus_id, self.uuid, self.goal.name(), self.workload.name(), self.depth,
-            num(s.power_w), s.core_offset, s.mem_offset, s.clock_cap_mhz,
+            num(s.power_w), s.core_offset, s.mem_offset, s.clock_cap_mhz, s.volt.core_mv, s.volt.msvdd_mv, s.volt.xbar_mhz, s.volt.boost_pct,
             num(self.speed_gain), num(self.efficiency_gain), num(self.base_bandwidth), num(self.base_tensor), num(self.base_power),
             num(self.final_bandwidth), num(self.final_tensor), num(self.final_power), self.finished, one_line(&self.notes)
         )
@@ -70,6 +70,12 @@ impl Run {
                 core_offset: get("core_offset")?.parse().ok()?,
                 mem_offset: get("mem_offset")?.parse().ok()?,
                 clock_cap_mhz: get("clock_cap_mhz").and_then(|v| v.parse().ok()).unwrap_or(0),
+                volt: Volt {
+                    core_mv: get("volt_core_mv").and_then(|v| v.parse().ok()).unwrap_or(0),
+                    msvdd_mv: get("volt_msvdd_mv").and_then(|v| v.parse().ok()).unwrap_or(0),
+                    xbar_mhz: get("volt_xbar_mhz").and_then(|v| v.parse().ok()).unwrap_or(0),
+                    boost_pct: get("volt_boost_pct").and_then(|v| v.parse().ok()).unwrap_or(0),
+                },
             },
             speed_gain: f("speed_gain"),
             efficiency_gain: f("efficiency_gain"),
@@ -107,6 +113,19 @@ pub fn describe(s: &Settings) -> String {
     parts.push(format!("memory {:+}", s.mem_offset));
     if s.clock_cap_mhz > 0 {
         parts.push(format!("cap {} MHz", s.clock_cap_mhz));
+    }
+    let v = &s.volt;
+    if v.core_mv != 0 {
+        parts.push(format!("core voltage {:+} mV", v.core_mv));
+    }
+    if v.msvdd_mv != 0 {
+        parts.push(format!("fabric voltage {:+} mV", v.msvdd_mv));
+    }
+    if v.xbar_mhz != 0 {
+        parts.push(format!("XBAR {:+} MHz", v.xbar_mhz));
+    }
+    if v.boost_pct != 0 {
+        parts.push(format!("voltage boost {}%", v.boost_pct));
     }
     parts.join(", ")
 }
@@ -181,11 +200,26 @@ pub struct Prefs {
     pub depth: u32,
     pub selected: Vec<String>,
     pub reset_on_exit: bool,
+    /// Also tune voltage through mVolt+ (off until the user switches it on).
+    pub use_volt: bool,
+    /// Allow raising voltage (voltage boost). Off by default.
+    pub allow_overvolt: bool,
+    /// Where mVolt+.exe is (empty = look in the usual places).
+    pub mvolt_path: String,
 }
 
 impl Default for Prefs {
     fn default() -> Prefs {
-        Prefs { goal: Goal::MaxSpeed, workload: Workload::Llm, depth: 5, selected: Vec::new(), reset_on_exit: false }
+        Prefs {
+            goal: Goal::MaxSpeed,
+            workload: Workload::Llm,
+            depth: 5,
+            selected: Vec::new(),
+            reset_on_exit: false,
+            use_volt: false,
+            allow_overvolt: false,
+            mvolt_path: String::new(),
+        }
     }
 }
 
@@ -200,6 +234,9 @@ impl Prefs {
             depth: get("depth").and_then(|v| v.parse().ok()).map(|v: u32| v.clamp(1, 10)).unwrap_or(d.depth),
             selected: get("selected").map(|v| v.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect()).unwrap_or_default(),
             reset_on_exit: get("reset_on_exit") == Some("true"),
+            use_volt: get("use_volt") == Some("true"),
+            allow_overvolt: get("allow_overvolt") == Some("true"),
+            mvolt_path: get("mvolt_path").unwrap_or("").to_string(),
         }
     }
 
@@ -208,12 +245,15 @@ impl Prefs {
         fs::write(
             dir.join("settings.txt"),
             format!(
-                "goal={}\nworkload={}\ndepth={}\nselected={}\nreset_on_exit={}\n",
+                "goal={}\nworkload={}\ndepth={}\nselected={}\nreset_on_exit={}\nuse_volt={}\nallow_overvolt={}\nmvolt_path={}\n",
                 self.goal.name(),
                 self.workload.name(),
                 self.depth,
                 self.selected.join(","),
-                self.reset_on_exit
+                self.reset_on_exit,
+                self.use_volt,
+                self.allow_overvolt,
+                self.mvolt_path.replace(['\r', '\n'], "")
             ),
         )
     }
@@ -247,7 +287,7 @@ mod tests {
             goal: Goal::Efficiency,
             workload: Workload::Balanced,
             depth: 7,
-            settings: Settings { power_w: 350.0, core_offset: 105, mem_offset: -20, clock_cap_mhz: 1800 },
+            settings: Settings { power_w: 350.0, core_offset: 105, mem_offset: -20, clock_cap_mhz: 1800, ..Settings::default() },
             speed_gain: 1.0712,
             efficiency_gain: 1.31,
             base_bandwidth: 760.1,
@@ -298,7 +338,7 @@ mod tests {
         assert_eq!(runs[0].1.when, 200);
         assert!(latest_for(&runs, "GPU-abc", "").is_some());
         assert!(latest_for(&runs, "other", "").is_none());
-        let p = Prefs { goal: Goal::Efficiency, workload: Workload::Training, depth: 9, selected: vec!["GPU-abc".into()], reset_on_exit: true };
+        let p = Prefs { goal: Goal::Efficiency, workload: Workload::Training, depth: 9, selected: vec!["GPU-abc".into()], reset_on_exit: true, use_volt: true, allow_overvolt: false, mvolt_path: "C:\\x\\mVolt+.exe".into() };
         p.save(&dir).unwrap();
         assert_eq!(Prefs::load(&dir), p);
         journal_start(&dir, "x");

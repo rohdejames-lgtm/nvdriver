@@ -4,6 +4,7 @@
 //! work. Run with no arguments for the window.
 
 mod model;
+mod mvolt;
 mod store;
 mod tune;
 
@@ -44,9 +45,12 @@ mod cli {
   GpuTune --probe              list the cards and what each lets us change (read-only)
   GpuTune --history            list the saved runs
   GpuTune --apply-last [--wait]  apply the newest saved run to every card (--wait: retry for a minute at startup)
-  GpuTune --reset              put every card back to stock power, offsets and clocks
+  GpuTune --reset [--voltage]  put every card back to stock power, offsets and clocks (--voltage: also mVolt+ voltage offsets)
   GpuTune --tune <index|bus id|all> [--goal max|efficiency] [--workload llm|balanced|training] [--depth 1-10]
-                               tune from the console (the window does the same with buttons)
+                               [--voltage] [--mvolt <path to mVolt+.exe>] [--overvolt]
+                               tune from the console (the window does the same with buttons).
+                               --voltage also tunes voltage through mVolt+ (depth 4 and up, needs administrator);
+                               voltage can only go down unless --overvolt is given
 ";
 
     fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -126,6 +130,16 @@ mod cli {
                 let errs = m.nv.reset(c.gpu, &c.info.caps);
                 println!("{}: {}", c.info.name, if errs.is_empty() { "stock".to_string() } else { errs.join("; ") });
             }
+            let prefs = store::Prefs::load(&store::data_dir());
+            if prefs.use_volt || has("--voltage") {
+                let path = (!prefs.mvolt_path.is_empty()).then(|| std::path::PathBuf::from(&prefs.mvolt_path));
+                for c in &m.cards {
+                    match app::reset_volt(&m, c, path.as_deref()) {
+                        Ok(()) => println!("{}: voltage offsets back to stock", c.info.name),
+                        Err(e) => println!("{}: voltage not reset: {e}", c.info.name),
+                    }
+                }
+            }
             return;
         }
         if let Some(which) = arg(&args, "--tune") {
@@ -134,6 +148,13 @@ mod cli {
                 workload: arg(&args, "--workload").and_then(Workload::parse).unwrap_or(Workload::Llm),
                 depth: arg(&args, "--depth").and_then(|v| v.parse().ok()).unwrap_or(3u32).clamp(1, 10),
                 max_temp_c: 85.0,
+                allow_overvolt: has("--overvolt"),
+            };
+            let prefs = store::Prefs::load(&store::data_dir());
+            let volt = app::VoltOpts {
+                use_volt: has("--voltage") || prefs.use_volt,
+                allow_overvolt: has("--overvolt"),
+                path: arg(&args, "--mvolt").map(std::path::PathBuf::from).or_else(|| (!prefs.mvolt_path.is_empty()).then(|| prefs.mvolt_path.clone().into())),
             };
             let sel: Vec<usize> = if which == "all" {
                 (0..m.cards.len()).filter(|&i| m.blocker(&m.cards[i]).is_none()).collect()
@@ -154,7 +175,7 @@ mod cli {
             }
             let shared = Shared { echo: true, ..Shared::default() };
             shared.stop.store(false, Ordering::Relaxed);
-            app::tune_cards(&m, &sel, &cfg, &shared);
+            app::tune_cards(&m, &sel, &cfg, &volt, &shared);
             return;
         }
         print!("{HELP}");

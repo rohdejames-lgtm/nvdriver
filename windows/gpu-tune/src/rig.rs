@@ -6,6 +6,7 @@ use std::sync::Mutex;
 
 use crate::bench::{Cuda, Device, Reading, Session};
 use crate::model::{Caps, Sample, Settings};
+use crate::mvolt::Mvolt;
 use crate::nvml::{Gpu, Nvml};
 use crate::store;
 use crate::tune::Rig;
@@ -57,12 +58,21 @@ pub struct HwRig<'a> {
     session: Option<Session<'a>>,
     applied: Option<Settings>,
     label: String,
+    /// Voltage side, when the user switched it on and mVolt+ answered.
+    mvolt: Option<Mvolt>,
 }
 
 impl<'a> HwRig<'a> {
     pub fn new(nv: &'a Nvml, cuda: &'a Cuda, dev: Device, gpu: Gpu, caps: Caps, shared: &'a Shared) -> Self {
         let label = format!("{} ({})", dev.name, dev.bus_id);
-        HwRig { nv, cuda, dev, gpu, caps, shared, session: None, applied: None, label }
+        HwRig { nv, cuda, dev, gpu, caps, shared, session: None, applied: None, label, mvolt: None }
+    }
+
+    /// Adds the voltage controls; the optimizer sees them in `caps`.
+    pub fn with_mvolt(mut self, mv: Mvolt) -> Self {
+        self.caps.volt = Some(mv.caps);
+        self.mvolt = Some(mv);
+        self
     }
 }
 
@@ -101,7 +111,14 @@ impl Rig for HwRig<'_> {
         }
         // if this trial takes the driver down, the next start knows which one it was
         store::journal_start(&store::data_dir(), &format!("{} {}", self.label, store::describe(s)));
-        let r = apply_settings(self.nv, self.gpu, &self.caps, s);
+        let mut r = apply_settings(self.nv, self.gpu, &self.caps, s);
+        if r.is_ok() {
+            if let Some(mv) = &self.mvolt {
+                if self.applied.map(|a| a.volt) != Some(s.volt) {
+                    r = mv.apply(&s.volt);
+                }
+            }
+        }
         if r.is_ok() {
             self.applied = Some(*s);
         }

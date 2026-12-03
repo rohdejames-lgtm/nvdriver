@@ -28,6 +28,8 @@ pub struct Config {
     /// 1 (quick) ..= 10 (most thorough).
     pub depth: u32,
     pub max_temp_c: f64,
+    /// Voltage boost (the only way up) may be tried. Off unless the user switched it on.
+    pub allow_overvolt: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -37,6 +39,9 @@ pub struct Plan {
     pub refine_rounds: u32,
     pub soak_secs: f64,
     pub cap_points: u32,
+    /// Which voltage controls depth unlocks: 0 none, 1 core voltage limits,
+    /// 2 + XBAR offset, 3 + fabric voltage limits, 4 + voltage boost (overvoltage only).
+    pub volt_level: u32,
 }
 
 pub fn plan(depth: u32) -> Plan {
@@ -47,6 +52,13 @@ pub fn plan(depth: u32) -> Plan {
         refine_rounds: (d / 2 + 1).min(6),
         soak_secs: 15.0 + 30.0 * (d - 1) as f64,
         cap_points: 2 + d,
+        volt_level: match d {
+            1..=3 => 0,
+            4..=5 => 1,
+            6..=7 => 2,
+            8..=9 => 3,
+            _ => 4,
+        },
     }
 }
 
@@ -62,6 +74,19 @@ pub fn estimate_secs(cfg: &Config, caps: &Caps) -> f64 {
     }
     if cfg.goal == Goal::Efficiency && caps.can_lock_clocks {
         trials += p.cap_points as f64;
+    }
+    if let Some(v) = caps.volt {
+        let walk = (p.coarse_steps / 2 + p.refine_rounds + 2) as f64;
+        trials += [
+            (p.volt_level >= 1 && v.core_floor_mv > 0),
+            (p.volt_level >= 2 && v.xbar_max_mhz > 0),
+            (p.volt_level >= 3 && v.msvdd_floor_mv > 0),
+            (p.volt_level >= 4 && v.boost_allowed && cfg.allow_overvolt),
+        ]
+        .iter()
+        .filter(|&&on| on)
+        .count() as f64
+            * walk;
     }
     trials * (p.trial_secs + 2.0) + p.soak_secs
 }
@@ -79,6 +104,7 @@ pub struct Outcome {
 
 const MEM_LIMIT: i32 = 2000;
 const CORE_LIMIT: i32 = 300;
+const BOOST_LIMIT: i32 = 100;
 
 struct Ctx<'a, R: Rig> {
     rig: &'a mut R,
@@ -112,24 +138,60 @@ impl<R: Rig> Ctx<'_, R> {
     }
 }
 
-/// Which setting a walk moves.
+/// Which setting a walk moves. Every walk goes outward from stock: `with`/`get`
+/// work in magnitudes, so a voltage that is lowered walks 0, 20, 40, ... mV.
 #[derive(Clone, Copy, PartialEq)]
 enum Axis {
     Mem,
     Core,
+    CoreVolt,
+    MsvddVolt,
+    Xbar,
+    Boost,
 }
 
-fn with(s: &Settings, axis: Axis, v: i32) -> Settings {
-    match axis {
-        Axis::Mem => Settings { mem_offset: v, ..*s },
-        Axis::Core => Settings { core_offset: v, ..*s },
+impl Axis {
+    fn name(self) -> &'static str {
+        match self {
+            Axis::Mem => "memory",
+            Axis::Core => "core",
+            Axis::CoreVolt => "core voltage limit",
+            Axis::MsvddVolt => "fabric voltage limit",
+            Axis::Xbar => "XBAR",
+            Axis::Boost => "voltage boost",
+        }
     }
+    fn unit(self) -> &'static str {
+        match self {
+            Axis::CoreVolt | Axis::MsvddVolt => " mV lower",
+            Axis::Boost => " %",
+            Axis::Xbar => " MHz",
+            _ => "",
+        }
+    }
+}
+
+fn with(s: &Settings, axis: Axis, mag: i32) -> Settings {
+    let mut o = *s;
+    match axis {
+        Axis::Mem => o.mem_offset = mag,
+        Axis::Core => o.core_offset = mag,
+        Axis::CoreVolt => o.volt.core_mv = -mag,
+        Axis::MsvddVolt => o.volt.msvdd_mv = -mag,
+        Axis::Xbar => o.volt.xbar_mhz = mag,
+        Axis::Boost => o.volt.boost_pct = mag.max(0) as u32,
+    }
+    o
 }
 
 fn get(s: &Settings, axis: Axis) -> i32 {
     match axis {
         Axis::Mem => s.mem_offset,
         Axis::Core => s.core_offset,
+        Axis::CoreVolt => -s.volt.core_mv,
+        Axis::MsvddVolt => -s.volt.msvdd_mv,
+        Axis::Xbar => s.volt.xbar_mhz,
+        Axis::Boost => s.volt.boost_pct as i32,
     }
 }
 
@@ -142,10 +204,9 @@ fn round_step(v: i32) -> i32 {
     }
 }
 
-/// Raises one offset while it keeps paying off; returns the best offset and its score.
-fn walk<R: Rig>(c: &mut Ctx<'_, R>, st: &Settings, axis: Axis, range_max: i32, best_score: f64) -> (i32, f64) {
-    let limit = range_max.min(if axis == Axis::Mem { MEM_LIMIT } else { CORE_LIMIT });
-    let name = if axis == Axis::Mem { "memory" } else { "core" };
+/// Moves one setting outward while it keeps paying off; returns the best magnitude and its score.
+fn walk<R: Rig>(c: &mut Ctx<'_, R>, st: &Settings, axis: Axis, limit: i32, best_score: f64) -> (i32, f64) {
+    let (name, unit) = (axis.name(), axis.unit());
     if limit <= 0 {
         return (get(st, axis), best_score);
     }
@@ -155,17 +216,17 @@ fn walk<R: Rig>(c: &mut Ctx<'_, R>, st: &Settings, axis: Axis, range_max: i32, b
     let mut bad: Option<i32> = None;
     let mut flat = 0;
     let mut at = good;
-    c.rig.say(&format!("Tuning the {name} offset (step {step}, up to {limit})"));
+    c.rig.say(&format!("Tuning {name} (step {step}{unit}, up to {limit}{unit})"));
     while at + step <= limit {
         at += step;
         let Some((m, sc)) = c.trial(&with(st, axis, at), c.plan.trial_secs) else { return (good, best) };
         if !c.ok(&m) {
             let why = if m.verified { format!("{:.0} C is over the limit", m.temp_c) } else { m.problem.clone() };
-            c.rig.say(&format!("  {name} {at:+}: stop ({why})"));
+            c.rig.say(&format!("  {name} {at}{unit}: stop ({why})"));
             bad = Some(at);
             break;
         }
-        c.rig.say(&format!("  {name} {at:+}: score {sc:.3} ({:.0} GB/s, {:.1} TFLOPS, {:.0} MHz, {:.0} W)", m.bandwidth_gbs, m.tensor_tflops, m.clock_mhz, m.power_w));
+        c.rig.say(&format!("  {name} {at}{unit}: score {sc:.3} ({:.0} GB/s, {:.1} TFLOPS, {:.0} MHz, {:.0} W)", m.bandwidth_gbs, m.tensor_tflops, m.clock_mhz, m.power_w));
         // Efficiency core walk only needs "still stable and not slower": the
         // clock-cap sweep afterwards turns that headroom into watts saved.
         let min_ok = if efficiency_core { best * 0.985 } else { best * 0.998 };
@@ -179,7 +240,7 @@ fn walk<R: Rig>(c: &mut Ctx<'_, R>, st: &Settings, axis: Axis, range_max: i32, b
             }
         } else {
             bad = Some(at);
-            c.rig.say(&format!("  {name} {at:+}: slower than before, stopping"));
+            c.rig.say(&format!("  {name} {at}{unit}: slower than before, stopping"));
             break;
         }
         if flat >= 2 {
@@ -208,7 +269,7 @@ fn walk<R: Rig>(c: &mut Ctx<'_, R>, st: &Settings, axis: Axis, range_max: i32, b
             good = get(st, axis);
         }
     }
-    c.rig.say(&format!("  {name} offset chosen: {good:+}"));
+    c.rig.say(&format!("  {name} chosen: {good}{unit}"));
     (good, best)
 }
 
@@ -256,7 +317,7 @@ pub fn run<R: Rig>(rig: &mut R, cfg: &Config) -> Outcome {
 
     // ---- memory
     if let Some((_, max)) = caps.mem_range {
-        let (v, sc) = walk(&mut c, &st, Axis::Mem, max, best);
+        let (v, sc) = walk(&mut c, &st, Axis::Mem, max.min(MEM_LIMIT), best);
         st.mem_offset = v;
         best = best.max(sc);
     } else {
@@ -268,11 +329,38 @@ pub fn run<R: Rig>(rig: &mut R, cfg: &Config) -> Outcome {
 
     // ---- core
     if let Some((_, max)) = caps.core_range {
-        let (v, sc) = walk(&mut c, &st, Axis::Core, max, best);
+        let (v, sc) = walk(&mut c, &st, Axis::Core, max.min(CORE_LIMIT), best);
         st.core_offset = v;
         best = best.max(sc);
     } else {
         out.notes.push("This card/driver does not allow a core offset.".into());
+    }
+    if c.rig.stopped() {
+        return finish(c, out, st, false);
+    }
+
+    // ---- voltage (through mVolt+), unlocked by depth
+    if let Some(vc) = caps.volt {
+        let steps: [(u32, Axis, i32); 4] = [
+            (1, Axis::CoreVolt, vc.core_floor_mv),
+            (2, Axis::Xbar, vc.xbar_max_mhz),
+            (3, Axis::MsvddVolt, vc.msvdd_floor_mv),
+            (4, Axis::Boost, if vc.boost_allowed && cfg.allow_overvolt { BOOST_LIMIT } else { 0 }),
+        ];
+        for (level, axis, limit) in steps {
+            if plan.volt_level < level || limit <= 0 {
+                continue;
+            }
+            if c.rig.stopped() {
+                break;
+            }
+            let (v, sc) = walk(&mut c, &st, axis, limit, best);
+            st = with(&st, axis, v);
+            best = best.max(sc);
+        }
+        if plan.volt_level == 0 {
+            out.notes.push("Voltage tuning starts at depth 4.".into());
+        }
     }
     if c.rig.stopped() {
         return finish(c, out, st, false);
@@ -318,6 +406,10 @@ fn finish<R: Rig>(mut c: Ctx<'_, R>, mut out: Outcome, mut st: Settings, complet
         }
         st.mem_offset = (st.mem_offset * 3 / 4).max(0);
         st.core_offset = (st.core_offset * 3 / 4).max(0);
+        st.volt.core_mv = st.volt.core_mv * 3 / 4;
+        st.volt.msvdd_mv = st.volt.msvdd_mv * 3 / 4;
+        st.volt.xbar_mhz = st.volt.xbar_mhz * 3 / 4;
+        st.volt.boost_pct = st.volt.boost_pct * 3 / 4;
     }
     if !clean && !c.rig.stopped() {
         c.rig.say("Could not find a clean setting beyond stock: returning to stock.");
@@ -342,6 +434,7 @@ fn finish<R: Rig>(mut c: Ctx<'_, R>, mut out: Outcome, mut st: Settings, complet
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{Volt, VoltCaps};
 
     /// A fake card: memory is stable to `mem_fail`, bandwidth stops rising at
     /// `mem_knee` and falls after it (error correction); the core is stable to
@@ -357,11 +450,15 @@ mod tests {
         stop_after: Option<u32>,
         n: u32,
         log: Vec<String>,
+        volt: Volt,
+        volt_fail: i32,
+        xbar_fail: i32,
+        volt_caps: Option<VoltCaps>,
     }
 
     impl Sim {
         fn new() -> Sim {
-            Sim { mem: 0, core: 0, cap: 0, power: 0.0, mem_knee: 900, mem_fail: 1400, core_fail: 150, stop_after: None, n: 0, log: vec![] }
+            Sim { mem: 0, core: 0, cap: 0, power: 0.0, mem_knee: 900, mem_fail: 1400, core_fail: 150, stop_after: None, n: 0, log: vec![], volt: Volt::default(), volt_fail: 90, xbar_fail: 200, volt_caps: Some(VoltCaps { core_floor_mv: 150, msvdd_floor_mv: 100, xbar_max_mhz: 300, boost_allowed: true }) }
         }
     }
 
@@ -376,9 +473,11 @@ mod tests {
                 can_lock_clocks: true,
                 max_clock_mhz: 2000,
                 has_tensor: true,
+                volt: self.volt_caps,
             }
         }
         fn apply(&mut self, s: &Settings) -> Result<(), String> {
+            self.volt = s.volt;
             self.mem = s.mem_offset;
             self.core = s.core_offset;
             self.cap = s.clock_cap_mhz;
@@ -396,6 +495,10 @@ mod tests {
                 s.problem = "tensor results wrong".into();
                 return s;
             }
+            if -self.volt.core_mv > self.volt_fail || self.volt.xbar_mhz > self.xbar_fail || self.volt.msvdd_mv < -60 {
+                s.problem = "tensor results wrong".into();
+                return s;
+            }
             let eff_mem = if self.mem <= self.mem_knee { self.mem } else { self.mem_knee - (self.mem - self.mem_knee) / 2 };
             s.bandwidth_gbs = 700.0 * (1.0 + 0.0002 * eff_mem as f64);
             let limit = if self.power > 0.0 { self.power } else { 320.0 };
@@ -407,7 +510,8 @@ mod tests {
             }
             s.clock_mhz = clock;
             s.tensor_tflops = 60.0 * clock / 1800.0;
-            s.power_w = 80.0 + 240.0 * (clock / 1800.0).powi(3).min(1.6);
+            s.power_w = (80.0 + 240.0 * (clock / 1800.0).powi(3).min(1.6)) * (1.0 + (self.volt.core_mv + self.volt.msvdd_mv / 2) as f64 / 800.0);
+            s.bandwidth_gbs *= 1.0 + 0.0001 * self.volt.xbar_mhz as f64;
             s.verified = true;
             s
         }
@@ -421,7 +525,7 @@ mod tests {
     }
 
     fn cfg(goal: Goal, depth: u32) -> Config {
-        Config { goal, workload: Workload::Llm, depth, max_temp_c: 85.0 }
+        Config { goal, workload: Workload::Llm, depth, max_temp_c: 85.0, allow_overvolt: false }
     }
 
     #[test]
@@ -479,5 +583,53 @@ mod tests {
         let caps = Sim::new().caps();
         let t: Vec<f64> = (1..=10).map(|d| estimate_secs(&cfg(Goal::MaxSpeed, d), &caps)).collect();
         assert!(t.windows(2).all(|w| w[1] > w[0]));
+    }
+
+    #[test]
+    fn undervolting_saves_power_and_stops_before_the_failure_edge() {
+        let mut sim = Sim::new();
+        let out = run(&mut sim, &cfg(Goal::Efficiency, 5));
+        assert!(out.finished, "{:?}", sim.log);
+        let v = out.settings.volt.core_mv;
+        assert!(v < 0 && v >= -90, "core voltage {v}: {:?}", sim.log);
+        assert_eq!(out.settings.volt.boost_pct, 0);
+        assert!(out.efficiency_gain > 1.1);
+    }
+
+    #[test]
+    fn voltage_starts_at_depth_four() {
+        let mut sim = Sim::new();
+        let out = run(&mut sim, &cfg(Goal::Efficiency, 3));
+        assert_eq!(out.settings.volt, Volt::default());
+        assert!(out.notes.iter().any(|n| n.contains("depth 4")));
+    }
+
+    #[test]
+    fn deeper_runs_also_tune_xbar_and_fabric_voltage() {
+        let mut sim = Sim::new();
+        let out = run(&mut sim, &cfg(Goal::MaxSpeed, 9));
+        assert!(out.finished, "{:?}", sim.log);
+        assert!(out.settings.volt.xbar_mhz > 0 && out.settings.volt.xbar_mhz <= 200, "{:?}", out.settings.volt);
+        assert!(out.settings.volt.msvdd_mv <= 0 && out.settings.volt.msvdd_mv >= -60);
+    }
+
+    #[test]
+    fn boost_is_only_tried_with_overvolt_on() {
+        let mut off = Sim::new();
+        let a = run(&mut off, &cfg(Goal::MaxSpeed, 10));
+        assert_eq!(a.settings.volt.boost_pct, 0);
+        assert!(!off.log.iter().any(|l| l.contains("voltage boost")));
+        let mut on = Sim::new();
+        let c = Config { allow_overvolt: true, ..cfg(Goal::MaxSpeed, 10) };
+        run(&mut on, &c);
+        assert!(on.log.iter().any(|l| l.contains("voltage boost")));
+    }
+
+    #[test]
+    fn without_mvolt_nothing_voltage_related_happens() {
+        let mut sim = Sim::new();
+        sim.volt_caps = None;
+        let out = run(&mut sim, &cfg(Goal::Efficiency, 10));
+        assert_eq!(out.settings.volt, Volt::default());
     }
 }

@@ -4,7 +4,8 @@
 use std::sync::atomic::Ordering;
 
 use crate::bench::{Cuda, Device};
-use crate::model::{Settings, Sample};
+use crate::model::{Sample, Settings, Volt};
+use crate::mvolt::{self, Mvolt};
 use crate::nvml::{Gpu, Info, Nvml};
 use crate::rig::{apply_settings, same_bus, HwRig, Shared};
 use crate::store::{self, Run};
@@ -82,8 +83,33 @@ pub fn capability_text(c: &Card) -> String {
     )
 }
 
+/// Whether and how to use mVolt+ for the voltage controls.
+#[derive(Clone, Debug, Default)]
+pub struct VoltOpts {
+    pub use_volt: bool,
+    pub allow_overvolt: bool,
+    pub path: Option<std::path::PathBuf>,
+}
+
+impl VoltOpts {
+    pub fn from_prefs(p: &store::Prefs) -> VoltOpts {
+        VoltOpts {
+            use_volt: p.use_volt,
+            allow_overvolt: p.allow_overvolt,
+            path: (!p.mvolt_path.is_empty()).then(|| p.mvolt_path.clone().into()),
+        }
+    }
+}
+
+/// Opens one card in mVolt+ (it must be installed, and the card name unique).
+pub fn open_mvolt(m: &Machine, card: &Card, path: Option<&std::path::Path>, allow_overvolt: bool) -> Result<Mvolt, String> {
+    let exe = mvolt::find_exe(path).ok_or("mVolt+.exe was not found (install mVolt+ and set its path)")?;
+    let same = m.cards.iter().filter(|c| c.info.name == card.info.name).count();
+    Mvolt::open(&exe, &card.info.name, same, allow_overvolt)
+}
+
 /// Tunes the given cards one after another. Each finished run is saved.
-pub fn tune_cards(m: &Machine, which: &[usize], cfg: &Config, shared: &Shared) -> Vec<Run> {
+pub fn tune_cards(m: &Machine, which: &[usize], cfg: &Config, volt: &VoltOpts, shared: &Shared) -> Vec<Run> {
     let mut runs = Vec::new();
     let Ok(cuda) = &m.cuda else {
         shared.say("CUDA is not available, nothing to tune.");
@@ -101,7 +127,23 @@ pub fn tune_cards(m: &Machine, which: &[usize], cfg: &Config, shared: &Shared) -
             shared.say(&format!("  note: {e}"));
         }
         let mut rig = HwRig::new(&m.nv, cuda, dev, card.gpu, card.info.caps.clone(), shared);
-        let out = tune::run(&mut rig, cfg);
+        let mut cfg = *cfg;
+        cfg.allow_overvolt = cfg.allow_overvolt && volt.allow_overvolt;
+        if volt.use_volt {
+            match open_mvolt(m, card, volt.path.as_deref(), cfg.allow_overvolt) {
+                Ok(mv) => match mv.restore() {
+                    Ok(()) => {
+                        shared.say(&format!("Voltage tuning through mVolt+ ({}): core limits {:.0}-{:.0} mV, up to {} mV lower{}.",
+                            mv.exe.display(), mv.base.nvvdd_min_mv, mv.base.nvvdd_max_mv, mv.caps.core_floor_mv,
+                            if cfg.allow_overvolt { ", voltage boost allowed" } else { ", voltage can only go down" }));
+                        rig = rig.with_mvolt(mv);
+                    }
+                    Err(e) => shared.say(&format!("  voltage tuning skipped: {e}. Run GpuTune as administrator.")),
+                },
+                Err(e) => shared.say(&format!("  voltage tuning skipped: {e}")),
+            }
+        }
+        let out = tune::run(&mut rig, &cfg);
         drop(rig);
         let run = Run {
             when: store::now(),
@@ -160,7 +202,16 @@ pub fn apply_run(m: &Machine, run: &Run) -> Result<String, String> {
         .find(|c| (!run.uuid.is_empty() && c.info.uuid == run.uuid) || same_bus(&c.info.bus_id, &run.bus_id))
         .ok_or_else(|| format!("{} ({}) is not in this PC any more", run.gpu, run.bus_id))?;
     apply_settings(&m.nv, card.gpu, &card.info.caps, &run.settings)?;
-    Ok(format!("{}: {}", card.info.name, store::describe(&run.settings)))
+    let mut note = String::new();
+    if run.settings.volt != Volt::default() {
+        let prefs = store::Prefs::load(&store::data_dir());
+        let path = (!prefs.mvolt_path.is_empty()).then(|| std::path::PathBuf::from(&prefs.mvolt_path));
+        let r = open_mvolt(m, card, path.as_deref(), run.settings.volt.boost_pct > 0).and_then(|mv| mv.apply(&run.settings.volt));
+        if let Err(e) = r {
+            note = format!(" (voltage NOT applied: {e})");
+        }
+    }
+    Ok(format!("{}: {}{}", card.info.name, store::describe(&run.settings), note))
 }
 
 /// Settings from `--apply-last`: the newest saved run for every card.
@@ -177,4 +228,9 @@ pub fn apply_last(m: &Machine) -> Vec<String> {
         }
     }
     lines
+}
+
+/// Puts the voltage controls of a card back to mVolt+'s stock values (all offsets 0).
+pub fn reset_volt(m: &Machine, card: &Card, path: Option<&std::path::Path>) -> Result<(), String> {
+    open_mvolt(m, card, path, false)?.reset_stock()
 }

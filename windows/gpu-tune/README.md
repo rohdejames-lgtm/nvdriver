@@ -1,5 +1,7 @@
 # GpuTune
 
+> Scan, baseline and auto-tune NVIDIA GPUs for AI work: power limit, memory and core offsets and clock ceiling. Pick *Max tokens/sec* or *Tokens per watt*, choose a depth from 1 (quick) to 10 (most thorough), and re-apply any saved run after a reboot. Windows, Rust, no CUDA toolkit needed.
+
 Scans the PC for NVIDIA cards, lets you pick which to tune, measures a stock
 baseline, then tunes **power limit, memory offset, core offset** and (for the
 efficiency goal) a **clock ceiling** for AI work. Standalone: it does not need
@@ -23,8 +25,33 @@ RunV100, a helper driver or test signing. Windows 10/11, NVIDIA driver 555+
 Command line: `--probe` (read-only capability dump), `--history`,
 `--apply-last [--wait]`, `--reset`, `--tune <index|bus id|all> --goal max|efficiency --depth N`.
 
-Build: `windows\build-gputune.ps1` (Rust + MSVC). Tests: `cargo test` in this folder
+Build: `.\build.ps1` (Rust + MSVC; output in `out\GpuTune.exe`). Tests: `cargo test`
 (optimizer vs. a simulated card, store round-trips).
+
+## Voltage tuning (through mVolt+)
+
+GpuTune can also tune **voltage** by driving [mVolt+](https://github.com/b00nz/mVolt)'s documented command line
+(`--status`, `--nvvdd-offsets`, `--msvdd-offsets`, `--xbar-offset`, `--boost`). It does not bundle mVolt+: install it
+yourself, tick *Also tune voltage with mVolt+* (or pass `--voltage` on the console) and run GpuTune as administrator.
+
+| Depth | Voltage controls added (on top of power limit, memory, core offset, clock cap) |
+|---|---|
+| 1-3 | none |
+| 4-5 | core voltage limits, lowered (REL and ALT together, up to 150 mV, never closer than 100 mV to the card's minimum) |
+| 6-7 | + XBAR clock offset (up to +300 MHz) |
+| 8-9 | + fabric (MSVDD) voltage limits, lowered, on cards that have them |
+| 10 | + voltage boost, **only if "Allow raising voltage" / `--overvolt` is on** |
+
+Safety rules, enforced in code and covered by tests:
+- voltage can only go **down** unless overvoltage is switched on, and then only through voltage boost (max 100 %);
+- every value is clamped to ranges derived from what mVolt+ `--status` reports for that card;
+- `--xoc` (the extended voltage ceiling) is never passed;
+- the values mVolt+ reported before the first change are written back after each trial that is not kept and at the end
+  of a run that finds nothing stable; *Reset* writes zero offsets;
+- two cards with the same name are refused (mVolt+ and Windows cannot be matched safely);
+- a trial that crashes the driver leaves a journal entry; the next run reports it.
+
+Not verified on silicon: no voltage run has been done on a real card yet. The RTX 3080 is marked experimental in mVolt+.
 
 ## Limits (read these)
 
@@ -47,3 +74,8 @@ Build: `windows\build-gputune.ps1` (Rust + MSVC). Tests: `cargo test` in this fo
   load (flicker/TDR possible). First real runs should be depth 1-3 on one
   non-display card.
 * Pascal and older: no tensor test; Turing+ untested apart from the cards above.
+
+## Credits
+
+The CUDA/NVML loading and the PTX load kernels are adapted from RunV100 (MIT,
+rohdejames-lgtm). Licensed MIT, see LICENSE.

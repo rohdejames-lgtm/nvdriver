@@ -38,6 +38,8 @@ const LIVE: i32 = 110;
 const LOG: i32 = 111;
 const RESET_EXIT: i32 = 113;
 const NOTE: i32 = 114;
+const USE_VOLT: i32 = 115;
+const ALLOW_OVER: i32 = 116;
 const HIST: i32 = 200;
 const HIST_TEXT: i32 = 201;
 const HIST_APPLY: i32 = 202;
@@ -342,7 +344,11 @@ fn build() {
     }
     send(WORKLOAD, CB_SETCURSEL, [Workload::Llm, Workload::Balanced, Workload::Training].iter().position(|&x| x == prefs.workload).unwrap_or(0), 0);
 
-    label("Depth: 1 = quick run ... 10 = finds the most perfect settings", (24, 296, 500, 20), 0, 0);
+    label("Depth: 1 = quick run ... 10 = finds the most perfect settings", (24, 296, 440, 20), 0, 0);
+    make("BUTTON", "Also tune voltage with mVolt+ (advanced, depth 4+, needs mVolt+ and administrator)", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP as u32, 0, (470, 270, 390, 22), USE_VOLT, Some(0));
+    set_checked(USE_VOLT, prefs.use_volt);
+    make("BUTTON", "Allow raising voltage (voltage boost). Off = voltage only goes down", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP as u32, 0, (470, 294, 390, 22), ALLOW_OVER, Some(0));
+    set_checked(ALLOW_OVER, prefs.allow_overvolt);
     make("msctls_trackbar32", "", (TBS_AUTOTICKS as u32) | WS_TABSTOP as u32, 0, (24, 318, 560, 34), DEPTH, Some(0));
     send(DEPTH, TBM_SETRANGE, 1, ((10 << 16) | 1) as isize);
     send(DEPTH, TBM_SETPOS, 1, prefs.depth as isize);
@@ -467,7 +473,7 @@ fn current_config() -> Config {
     let goal = if checked(GOAL_EFF) { Goal::Efficiency } else { Goal::MaxSpeed };
     let workload = [Workload::Llm, Workload::Balanced, Workload::Training][send(WORKLOAD, CB_GETCURSEL, 0, 0).clamp(0, 2) as usize];
     let depth = send(DEPTH, TBM_GETPOS, 0, 0).clamp(1, 10) as u32;
-    Config { goal, workload, depth, max_temp_c: 85.0 }
+    Config { goal, workload, depth, max_temp_c: 85.0, allow_overvolt: checked(ALLOW_OVER) }
 }
 
 fn selected_cards() -> Vec<usize> {
@@ -515,7 +521,8 @@ fn start() {
     set_text(LOG, "");
     let (m, shared) = (s.machine.clone(), s.shared.clone());
     let handle = std::thread::spawn(move || {
-        app::tune_cards(&m, &sel, &cfg, &shared);
+        let volt = app::VoltOpts::from_prefs(&Prefs::load(&store::data_dir()));
+        app::tune_cards(&m, &sel, &cfg, &volt, &shared);
         shared.say("Done.");
         st().running.store(false, Ordering::Relaxed);
     });
@@ -569,7 +576,16 @@ fn save_prefs() {
     let m = &st().machine;
     let cfg = current_config();
     let selected = selected_cards().iter().map(|&i| m.cards[i].info.uuid.clone()).collect();
-    let _ = Prefs { goal: cfg.goal, workload: cfg.workload, depth: cfg.depth, selected, reset_on_exit: checked(RESET_EXIT) }.save(&store::data_dir());
+    let old = Prefs::load(&store::data_dir());
+    let use_volt = checked(USE_VOLT);
+    // remember where mVolt+ is: the apply-at-startup task runs as another user and cannot guess it
+    let mvolt_path = if use_volt && old.mvolt_path.is_empty() {
+        crate::mvolt::find_exe(None).map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
+    } else {
+        old.mvolt_path
+    };
+    let _ = Prefs { goal: cfg.goal, workload: cfg.workload, depth: cfg.depth, selected, reset_on_exit: checked(RESET_EXIT), use_volt, allow_overvolt: checked(ALLOW_OVER), mvolt_path }
+        .save(&store::data_dir());
 }
 
 /// True when the window may close.
@@ -591,6 +607,7 @@ fn close() -> bool {
     if checked(RESET_EXIT) {
         for c in &s.machine.cards {
             s.machine.nv.reset(c.gpu, &c.info.caps);
+            let _ = reset_volt_of(c);
         }
     }
     true
@@ -747,6 +764,7 @@ fn slider_values() -> Settings {
     let k = manual_card().map(|c| c.info.caps.clone()).unwrap_or_default();
     let cap = send(M_CAP, TBM_GETPOS, 0, 0) as u32;
     Settings {
+        volt: Default::default(),
         power_w: if unsafe { IsWindowEnabled(item(M_POWER)) } != 0 { send(M_POWER, TBM_GETPOS, 0, 0) as f64 } else { 0.0 },
         core_offset: send(M_CORE, TBM_GETPOS, 0, 0) as i32,
         mem_offset: send(M_MEM, TBM_GETPOS, 0, 0) as i32,
@@ -777,9 +795,20 @@ fn manual_apply() {
 
 fn manual_reset() {
     let Some(c) = manual_card() else { return };
-    let errs = st().machine.nv.reset(c.gpu, &c.info.caps);
+    let mut errs = st().machine.nv.reset(c.gpu, &c.info.caps);
+    errs.extend(reset_volt_of(c).err());
     manual_load();
     set_text(M_LIVE, &if errs.is_empty() { "Back to stock.".to_string() } else { errs.join("; ") });
+}
+
+/// Voltage offsets back to stock, when voltage tuning is switched on in the settings.
+fn reset_volt_of(c: &app::Card) -> Result<(), String> {
+    let prefs = Prefs::load(&store::data_dir());
+    if !prefs.use_volt {
+        return Ok(());
+    }
+    let path = (!prefs.mvolt_path.is_empty()).then(|| std::path::PathBuf::from(&prefs.mvolt_path));
+    app::reset_volt(&st().machine, c, path.as_deref())
 }
 
 fn manual_live() {

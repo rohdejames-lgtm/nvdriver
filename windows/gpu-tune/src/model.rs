@@ -31,6 +31,46 @@ pub struct Caps {
     pub can_lock_clocks: bool,
     pub max_clock_mhz: u32,
     pub has_tensor: bool,
+    /// Voltage controls reachable through mVolt+ (None = not used or not available).
+    pub volt: Option<VoltCaps>,
+}
+
+/// What the voltage side may change on one card (from mVolt+ `--status`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VoltCaps {
+    /// Most the core voltage limits may be lowered, mV (0 = no room).
+    pub core_floor_mv: i32,
+    /// Same for the fabric rail (0 = the card has no fabric limits).
+    pub msvdd_floor_mv: i32,
+    /// Largest XBAR clock offset to try, MHz (0 = not available).
+    pub xbar_max_mhz: i32,
+    /// Voltage boost may be raised (only with overvoltage switched on).
+    pub boost_allowed: bool,
+}
+
+/// Voltage changes, as deltas from what mVolt+ reported before the first change.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Volt {
+    /// Core voltage limits (REL and ALT together), mV, zero or negative.
+    pub core_mv: i32,
+    /// Fabric voltage limits, mV, zero or negative.
+    pub msvdd_mv: i32,
+    /// XBAR clock offset, MHz, zero or positive.
+    pub xbar_mhz: i32,
+    /// Voltage boost, percent (overvoltage; needs the switch).
+    pub boost_pct: u32,
+}
+
+impl Volt {
+    /// The same request forced into what `caps` allows.
+    pub fn clamped(&self, c: &VoltCaps) -> Volt {
+        Volt {
+            core_mv: self.core_mv.clamp(-c.core_floor_mv, 0),
+            msvdd_mv: self.msvdd_mv.clamp(-c.msvdd_floor_mv, 0),
+            xbar_mhz: self.xbar_mhz.clamp(0, c.xbar_max_mhz),
+            boost_pct: if c.boost_allowed { self.boost_pct.min(100) } else { 0 },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,6 +162,7 @@ pub struct Settings {
     pub mem_offset: i32,
     /// Graphics clock ceiling, MHz. 0 = none.
     pub clock_cap_mhz: u32,
+    pub volt: Volt,
 }
 
 /// Speed relative to the baseline (1.0 = stock): weighted geometric mean of
