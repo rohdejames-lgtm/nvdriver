@@ -11,7 +11,7 @@ param(
     [string]$RustRoot = (Join-Path $PSScriptRoot '.toolchains\rust'),
     [switch]$SkipTests
 )
-$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Continue'  # cargo writes progress to stderr; exit codes are checked below
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 $private = Join-Path $RustRoot 'cargo\bin\cargo.exe'
 if (Test-Path $private) {
