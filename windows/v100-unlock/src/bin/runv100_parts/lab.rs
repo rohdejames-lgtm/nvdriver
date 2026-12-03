@@ -2806,7 +2806,8 @@ fn set_cli(args: &[String]) -> i32 {
 
 /// Shows the panel whenever RunV100 is not busy, and fills the boxes.
 fn apply_manual_update(hwnd: HWND) {
-    let busy = ui().busy;
+    // a preview picture always shows the panel
+    let busy = ui().busy && !PREVIEW.load(Ordering::Relaxed);
     let (show, fill, newly, saving) = {
         let mut m = manual();
         let show = !busy && m.ready;
