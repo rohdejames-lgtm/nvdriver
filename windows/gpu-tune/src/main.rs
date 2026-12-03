@@ -108,6 +108,9 @@ mod cli {
                 println!("  now: {} MHz core, {} MHz memory, {:.0} W of {:.0} W limit, {:.0} C", i.clock_mhz, i.mem_clock_mhz, i.power_w, i.power_limit_w, i.temp_c);
                 println!("  offsets now: core {:?}, memory {:?}; max clock {} MHz", i.core_offset, i.mem_offset, i.caps.max_clock_mhz);
                 println!("  can change: {}", app::capability_text(c));
+                for l in m.nv.offset_diagnostics(c.gpu) {
+                    println!("    {l}");
+                }
                 println!("  tunable: {}", m.blocker(c).map(|b| format!("no ({b})")).unwrap_or_else(|| "yes".into()));
             }
             return;
