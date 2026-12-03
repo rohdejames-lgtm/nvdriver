@@ -1332,13 +1332,14 @@ fn run_optimizer(g: &Gpus, opts: &Options, memory: bool) -> Result<Option<(tune:
         confirm: depth.confirm,
     };
     say(&format!(
-        "Optimizer for {}: max GPU {} °C, HBM {} °C, {}. Memory NDIV {:?} (stock {stock}), core {:?} MHz, power {power_min}..{power_max} W (default {power_default} W)",
+        "Optimizer for {}: max GPU {} °C, HBM {} °C, {}. Memory NDIV {:?} (stock {stock}), core {:?} MHz (if stock runs too hot, the climb starts at {:?} MHz), power {power_min}..{power_max} W (default {power_default} W)",
         opts.profile.label(),
         temps.core,
         temps.hbm,
         depth_text(&depth, memory && !no_helper(), opts.profile.per_watt()),
         limits.ndivs,
-        limits.cores
+        limits.cores,
+        limits.cores_low
     ));
     if !memory {
         say("The memory clock stays at stock (that needs the helper driver); core clock and power limit are tuned.");

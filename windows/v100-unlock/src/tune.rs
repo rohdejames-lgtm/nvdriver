@@ -432,12 +432,15 @@ pub fn optimize(
                 _ => return Err(first),
             }
             let better_climb = |t: &Trial, than: &Trial| limits.score(t, &base) > limits.score(than, &base) + NOISE;
-            // core up at the lowest power: the highest clock that holds
+            // core up at the lowest power while it holds; the highest clock
+            // that is no slower is kept (a clock the power limit holds back
+            // can measure slower than a lower one)
             let mut held = first;
             for &core in &ladder[1..] {
                 let t = run(rig, Setting { core_mhz: core, ..held.setting }, Phase::Climb, &mut trials, Some(&base));
                 match t.verdict {
-                    Verdict::Pass => held = t,
+                    Verdict::Pass if limits.score(&t, &base) >= limits.score(&held, &base) - NOISE => held = t,
+                    Verdict::Pass => {}
                     Verdict::Stopped => return stop(held, trials),
                     Verdict::TooHot => {
                         climb_hot_core = Some(core);
@@ -1055,6 +1058,32 @@ mod tests {
         assert_eq!(climb, vec![(135, 50), (600, 50), (1230, 50), (1230, 75), (1230, 100)]);
         assert_eq!(out.best.setting, Setting { ndiv: 65, core_mhz: 1230, power_w: 75 });
         assert!(rig.0.iter().skip_while(|(_, p)| *p != Phase::Climb).all(|(s, _)| s.power_w <= 100));
+    }
+
+    #[test]
+    fn the_climb_keeps_a_lower_clock_that_measured_faster() {
+        /// Like [`Low`], but a clock over what the power limit allows
+        /// throttles and runs 10% slower than the cap.
+        struct Throttles(Vec<(Setting, Phase)>);
+        impl Rig for Throttles {
+            fn trial(&mut self, s: Setting, phase: Phase) -> Trial {
+                let mut t = Low(Vec::new()).trial(s, phase);
+                self.0.push((s, phase));
+                if s.core_mhz as f64 > s.power_w as f64 / 0.1 {
+                    t.bandwidth_gbs *= 0.9;
+                    t.tensor_tflops *= 0.9;
+                }
+                t
+            }
+        }
+        let mut rig = Throttles(Vec::new());
+        let lim = Limits { ndivs: vec![65], cores: vec![1230], cores_low: vec![135, 500, 800], power_min_w: 50, ..limits() };
+        optimize(&mut rig, &lim, &mut |_, _, _| {}).unwrap();
+        let climb: Vec<(u32, u32)> =
+            rig.0.iter().filter(|(_, p)| *p == Phase::Climb).map(|(s, _)| (s.core_mhz, s.power_w)).collect();
+        // 500 MHz fits 50 W exactly; 800 and 1230 throttle: the power climb starts from 500
+        assert_eq!(&climb[..4], &[(135, 50), (500, 50), (800, 50), (1230, 50)]);
+        assert_eq!(climb[4], (500, 75));
     }
 
     #[test]
