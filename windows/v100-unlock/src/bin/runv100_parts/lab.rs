@@ -1212,9 +1212,16 @@ impl tune::Rig for WinRig<'_> {
             t.tensor_tflops = 0.0;
         }
         for (card, before) in self.g.cards.iter().zip(&ecc_before) {
-            if let (Some((c0, _, _)), Some((c1, u1, p1))) = (before, self.g.nvml.ecc(card.nvml)) {
-                if (c1 > *c0 || u1 > 0 || p1) && problem.is_none() {
-                    problem = Some((Verdict::Errors, format!("{}: ECC corrected {c0} -> {c1}, uncorrected {u1}", card.dev.bus_id)));
+            // only what changed during this trial: a page retirement stays
+            // pending (and counts stay up) until the driver reloads, and must
+            // not fail every later trial
+            if let (Some((c0, u0, p0)), Some((c1, u1, p1))) = (before, self.g.nvml.ecc(card.nvml)) {
+                if (c1 > *c0 || u1 > *u0 || (p1 && !*p0)) && problem.is_none() {
+                    let pending = if p1 && !*p0 { ", a memory page retirement is now pending" } else { "" };
+                    problem = Some((
+                        Verdict::Errors,
+                        format!("{}: ECC corrected {c0} -> {c1}, uncorrected {u0} -> {u1}{pending}", card.dev.bus_id),
+                    ));
                 }
             }
         }
@@ -2956,11 +2963,13 @@ fn manual_save(power: &str, core: &str) -> Result<String, String> {
     if ids.is_empty() {
         return Err("no Tesla V100 found".into());
     }
-    // like the startup task: no change on a card with uncorrected errors
+    // no change on a card with uncorrected errors (a page retirement
+    // pending after corrected errors is the driver's normal protection and
+    // takes effect at the next reboot: power and core clock may still change)
     for id in &ids {
         match read_ecc(id) {
-            Some(e) if e.uncorrected > 0 || e.pending => {
-                return Err(format!("{id} has uncorrected ECC errors or a page retirement pending"));
+            Some(e) if e.uncorrected > 0 => {
+                return Err(format!("{id} has uncorrected ECC errors this boot; reboot first"));
             }
             Some(_) => {}
             None => return Err(format!("cannot read the ECC counters of {id}")),

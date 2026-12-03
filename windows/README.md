@@ -177,8 +177,10 @@ driver.
   number), then runs tensor-core math and checks a sample of its exact results. A trial
   fails on any of:
   * a wrong memory word or a wrong value in the tensor sample,
-  * a new corrected ECC error, any uncorrected one since boot, or a page
-    retirement pending,
+  * a new corrected or uncorrected ECC error during the trial, or a page
+    retirement that became pending during it (one already pending from an
+    earlier trial does not fail the later ones; it takes effect at the
+    next reboot),
   * an HBM2 PLL that backed off or a memory partition that lost its lock
     when re-read after the load,
   * NVIDIA's own thermal or hardware slowdown kicking in,
@@ -223,7 +225,9 @@ to the nearest one (the log says so). **Save** sets both on every V100 at
 once, writes them to `RunV100.cfg` and creates the startup task below, so
 they come back after every reboot. Saving stock values (both boxes empty or
 at stock) removes the startup task. Nothing is saved on a card with
-uncorrected ECC errors or a page retirement pending.
+uncorrected ECC errors this boot. A page retirement pending after corrected
+errors (the driver's normal protection, done at the next reboot) does not
+block a save.
 
 The same from a prompt: `RunV100.exe --set 200 1290` (`stock` for either
 value), result in `C:\ProgramData\V100Unlock\set.txt`.

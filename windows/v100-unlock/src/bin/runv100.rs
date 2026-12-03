@@ -847,7 +847,7 @@ mod win {
         if no_helper() {
             for (id, before) in &baseline {
                 match read_ecc(id) {
-                    Some(now) if now.corrected > before.corrected || now.uncorrected > 0 || now.pending => {
+                    Some(now) if now.corrected > before.corrected || now.uncorrected > before.uncorrected || (now.pending && !before.pending) => {
                         return Err((S_CHECK, format!("new ECC errors on {id}"), true));
                     }
                     Some(_) => {}
@@ -889,7 +889,7 @@ mod win {
         }
         for (id, before) in baseline {
             match read_ecc(id) {
-                Some(now) if now.corrected > before.corrected || now.uncorrected > 0 || now.pending => {
+                Some(now) if now.corrected > before.corrected || now.uncorrected > before.uncorrected || (now.pending && !before.pending) => {
                     return Err(format!("new ECC errors on {id} right after the change"));
                 }
                 Some(_) => {}
